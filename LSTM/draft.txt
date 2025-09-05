@@ -1,0 +1,641 @@
+import cv2
+import numpy as np
+import mediapipe as mp
+from tensorflow.keras.models import load_model
+from collections import deque
+import math
+
+SEQUENCE_LENGTH = 10
+FPS = 30
+EAR_PARTIAL   = 0.22
+# yawn_thresh = 0.4 
+SEQ_BUFFER = deque(maxlen=SEQUENCE_LENGTH)
+
+MOUTH_INDICES = [
+    61, 146, 91, 181, 84, 17, 314, 405, 321, 375,
+    291, 61, 78, 95, 88, 178, 87, 14, 317, 402,
+    318, 324, 308, 78
+]
+
+MOUTH_LANDMARKS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291]
+
+# Inner lips
+INNER_LIPS = [13, 14, 17, 18, 82, 312]
+# Outer lips
+OUTER_LIPS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375,
+               291, 61, 78, 95, 88, 178, 87, 14, 317, 402,
+               318, 324, 308, 78]
+
+lstm_model = load_model('models/model.h5')
+
+def get_head_pitch_yaw_roll(lm, w, h):
+    # 2D approximation
+    nose = np.array([lm[1].x*w, lm[1].y*h])
+    left_eye = np.array([lm[33].x*w, lm[33].y*h])
+    right_eye = np.array([lm[263].x*w, lm[263].y*h])
+    # roll: tilt of eyes
+    eye_line = right_eye - left_eye
+    roll = math.atan2(eye_line[1], eye_line[0]) * 180 / math.pi
+    # yaw: nose relative to eyes (left-right)
+    yaw = math.atan2(nose[0] - (left_eye[0]+right_eye[0])/2,
+                     eye_line[0] if eye_line[0]!=0 else 1e-6) * 180 / math.pi    
+    # pitch: vertical movement of nose relative to eyes
+    pitch = math.atan2(nose[1] - (left_eye[1]+right_eye[1])/2,
+                       eye_line[1] if eye_line[1]!=0 else 1e-6) * 180 / math.pi
+    return pitch, yaw, roll
+
+mp_face_mesh = mp.solutions.face_mesh
+
+def get_status_color(status):
+    return {"Normal": (0,255,0), "Sleepy": (0,255,255), "Drowsy": (0,0,255)}.get(status, (0,255,0))
+
+def get_bbox(landmarks, indices, w, h, padding=5):
+    points = [(int(landmarks[i].x*w), int(landmarks[i].y*h)) for i in indices]
+    x_coords, y_coords = [p[0] for p in points], [p[1] for p in points]
+    x_min, y_min, x_max, y_max = min(x_coords), min(y_coords), max(x_coords), max(y_coords)
+    return max(0, x_min-padding), max(0, y_min-padding), min(w, x_max+padding), min(h, y_max+padding)
+
+# def get_mouth_bbox(lm, w, h, padding_top=5, padding_bottom=5, padding_side=5):
+#     all_indices = INNER_LIPS + OUTER_LIPS
+#     points = [(int(lm[i].x*w), int(lm[i].y*h)) for i in all_indices]
+#     x_coords, y_coords = [p[0] for p in points], [p[1] for p in points]
+#     x_min, y_min, x_max, y_max = min(x_coords), min(y_coords), max(x_coords), max(y_coords)
+    
+#     # Use separate padding
+#     x_min = max(0, x_min - padding_side)
+#     x_max = min(w, x_max + padding_side)
+#     y_min = max(0, y_min - padding_top)
+#     y_max = min(h, y_max + padding_bottom)
+    
+#     return x_min, y_min, x_max, y_max
+
+def get_mouth_bbox(lm, w, h, padding_top=15, padding_bottom=10, padding_side=10):
+    all_indices = INNER_LIPS + OUTER_LIPS
+    points = [(int(lm[i].x*w), int(lm[i].y*h)) for i in all_indices]
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    x1, x2 = max(0, min(xs)-padding_side), min(w, max(xs)+padding_side)
+    y1, y2 = max(0, min(ys)-padding_top), min(h, max(ys)+padding_bottom)
+    return x1, y1, x2, y2
+
+def preprocess_eye(frame, bbox):
+    x1,y1,x2,y2 = bbox
+    eye = frame[y1:y2, x1:x2]
+    if eye.size == 0: return np.zeros(1024, dtype="float32")
+    eye = cv2.resize(cv2.cvtColor(eye, cv2.COLOR_BGR2GRAY), (32,32))
+    return eye.flatten().astype("float32") / 255.0
+
+def preprocess_mouth(landmarks, w, h, indices):
+    feat = []
+    for i in indices:
+        feat.extend([landmarks[i].x, landmarks[i].y])
+    arr = np.zeros(1024, dtype="float32")
+    arr[:len(feat)] = feat
+    return arr
+
+def eye_aspect_ratio(lm, idx, w, h):
+    p = [(int(lm[i].x*w), int(lm[i].y*h)) for i in idx]
+    A = np.linalg.norm(np.array(p[1])-np.array(p[5]))
+    B = np.linalg.norm(np.array(p[2])-np.array(p[4]))
+    C = np.linalg.norm(np.array(p[0])-np.array(p[3]))
+    return (A+B)/(2.0*C)
+
+def compute_yawn_ratio(lm, w, h):
+    try:
+        verticals = [
+            abs((lm[13].y - lm[14].y)*h),
+            abs((lm[17].y - lm[18].y)*h),
+            abs((lm[82].y - lm[312].y)*h)
+        ]
+        left = lm[61].x * w
+        right = lm[291].x * w
+        horizontal = max(abs(right-left), 1e-6)
+        return np.array([np.mean(verticals)/horizontal], dtype=np.float32)
+    except:
+        return np.array([0.0], dtype=np.float32)
+    
+def safe_imshow(name, frame, bbox):
+    x1, y1, x2, y2 = bbox
+    if x2 > x1 and y2 > y1:
+        cv2.imshow(name, frame[y1:y2, x1:x2])
+    else:
+        print(f"Skipping imshow {name}: invalid bbox {bbox}")
+
+def extract_features(frame, lm, w, h):
+    left_eye_idx = [33,160,158,133,153,144]
+    right_eye_idx = [362,385,387,263,373,380]
+    lx_min, ly_min, lx_max, ly_max = get_bbox(lm, left_eye_idx, w, h)
+    rx_min, ry_min, rx_max, ry_max = get_bbox(lm, right_eye_idx, w, h)
+    left_eye = preprocess_eye(frame, (lx_min, ly_min, lx_max, ly_max))
+    right_eye = preprocess_eye(frame, (rx_min, ry_min, rx_max, ry_max))
+    ear_avg = (eye_aspect_ratio(lm, left_eye_idx, w, h) + eye_aspect_ratio(lm, right_eye_idx, w, h))/2
+    # eyes_feat = np.concatenate([ (left_eye+right_eye)/2, [ear_avg] ])
+    left_eye = preprocess_eye(frame, (lx_min, ly_min, lx_max, ly_max))
+    right_eye = preprocess_eye(frame, (rx_min, ry_min, rx_max, ry_max))
+    ear_avg = (eye_aspect_ratio(lm, left_eye_idx, w, h) + eye_aspect_ratio(lm, right_eye_idx, w, h))/2
+    safe_imshow("Left Eye", frame, (lx_min, ly_min, lx_max, ly_max))
+    safe_imshow("Right Eye", frame, (rx_min, ry_min, rx_max, ry_max))
+    print("EAR left, right:", eye_aspect_ratio(lm, left_eye_idx, w, h), eye_aspect_ratio(lm, right_eye_idx, w, h))
+    # Use average of left+right eyes as before
+    eyes_feat = np.concatenate([ (left_eye+right_eye)/2, [ear_avg] ])
+    mouth_feat = np.concatenate([preprocess_mouth(lm, w, h, MOUTH_INDICES), compute_yawn_ratio(lm, w, h)])
+    return np.concatenate([eyes_feat, mouth_feat])  # shape (2050,)
+
+# # ========= WINDOW UTILS =========
+# cv2.namedWindow("Left Eye", cv2.WINDOW_NORMAL)
+# cv2.namedWindow("Right Eye", cv2.WINDOW_NORMAL)
+# cv2.namedWindow("Mouth", cv2.WINDOW_NORMAL)
+
+# # Position the windows (you can adjust these values)
+# cv2.moveWindow("Left Eye", 700, 50)
+# cv2.moveWindow("Right Eye", 700, 250)
+# cv2.moveWindow("Mouth", 700, 450)
+
+def safe_imshow_crop(name, frame, bbox):
+    x1, y1, x2, y2 = bbox
+    if x2 > x1 and y2 > y1:
+        crop = frame[y1:y2, x1:x2]
+        if crop.size > 0:
+            cv2.imshow(name, crop)
+            return crop
+    return None
+
+def extract_features_debug(frame, lm, w, h):
+    left_eye_idx = [33,160,158,133,153,144]
+    right_eye_idx = [362,385,387,263,373,380]
+    lx_min, ly_min, lx_max, ly_max = get_bbox(lm, left_eye_idx, w, h)
+    rx_min, ry_min, rx_max, ry_max = get_bbox(lm, right_eye_idx, w, h)
+    left_eye = preprocess_eye(frame, (lx_min, ly_min, lx_max, ly_max))
+    right_eye = preprocess_eye(frame, (rx_min, ry_min, rx_max, ry_max))
+    ear_avg = (eye_aspect_ratio(lm, left_eye_idx, w, h) + 
+               eye_aspect_ratio(lm, right_eye_idx, w, h)) / 2.0
+    # safe_imshow_crop("Left Eye", frame, (lx_min, ly_min, lx_max, ly_max))
+    # safe_imshow_crop("Right Eye", frame, (rx_min, ry_min, rx_max, ry_max))
+    # safe_imshow_crop("Mouth", frame, mouth_bbox)
+    eyes_feat = np.concatenate([(left_eye+right_eye)/2, [ear_avg]])
+    mouth_feat = np.concatenate([preprocess_mouth(lm, w, h, MOUTH_INDICES), compute_yawn_ratio(lm, w, h)])
+    features = np.concatenate([eyes_feat, mouth_feat])
+    print("Feature vector min/max/mean:", features.min(), features.max(), features.mean())
+    return features
+
+# cap = cv2.VideoCapture(0)
+# with mp_face_mesh.FaceMesh(max_num_faces=1, refine_landmarks=True, min_detection_confidence=0.5, min_tracking_confidence=0.5) as face_mesh:
+
+#     frame_count = 0
+#     frame_closed = 0
+#     consec_yawn = 0
+#     prev_status = "Normal"
+#     last_probs = [0.0,0.0,0.0]
+#     dynamic_thresh = 0.45
+
+#     while cap.isOpened():
+#         ret, frame = cap.read()
+#         if not ret: break
+#         frame_count += 1
+#         frame = cv2.flip(frame,1)
+#         h,w = frame.shape[:2]
+#         results = face_mesh.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+#         if results.multi_face_landmarks:
+#             lm = results.multi_face_landmarks[0].landmark
+
+#             # features = extract_features(frame, lm, w, h)
+#             features = extract_features_debug(frame, lm, w, h)
+#             SEQ_BUFFER.append(features)
+#             print("Features min/max/mean:", features.min(), features.max(), features.mean())
+
+#             if len(SEQ_BUFFER) == SEQUENCE_LENGTH:
+#                 seq = np.array(SEQ_BUFFER)[None,...]
+#                 probs = lstm_model.predict(seq, verbose=0)[0]
+#             else:
+#                 probs = last_probs
+            
+#             last_probs = probs
+#             prob_open, prob_close, prob_yawn = probs
+
+#             pitch, yaw, roll = get_head_pitch_yaw_roll(lm, w, h)
+
+#             # --- ADJUST EAR threshold dynamically ---
+#             EAR = (eye_aspect_ratio(lm, [33,160,158,133,153,144], w, h) +
+#                 eye_aspect_ratio(lm, [362,385,387,263,373,380], w, h)) / 2.0
+#             yawn_ratio = compute_yawn_ratio(lm, w, h)[0]
+            
+#             # TEMPORARY REAL-TIME PROXY (bypass LSTM for debugging)
+#             EAR_min = 0.10  # typical fully closed
+#             EAR_max = 0.30  # typical fully open
+#             EAR_partial = 0.22 # partially open
+#             prob_open = np.clip((EAR - EAR_min) / (EAR_max - EAR_min), 0, 1)
+#             prob_close = 1.0 - prob_open
+#             prob_yawn  = yawn_ratio * 1.75    # scale for testing
+
+#             # --- Dynamic threshold adjustment based on head pitch ---
+#             adjusted_thresh = dynamic_thresh
+#             if pitch > 15:  # looking down
+#                 adjusted_thresh *= 1.2
+#             elif pitch < -10:  # looking up
+#                 adjusted_thresh *= 0.9
+
+#             # # --- Determine eye status with partially open ---
+#             EAR_partial = 0.22  # tune this threshold
+#             if EAR < EAR_min:
+#                 eye_status = "Closed"
+#             elif EAR_min <= EAR < EAR_partial:
+#                 eye_status = "Partially Open"
+#             else:
+#                 eye_status = "Open"
+
+#             # Weight LSTM and EAR
+#             weight_lstm = 0.7
+#             weight_ear = 0.3
+
+#             # Probabilities
+#             prob_close = weight_lstm * prob_close + weight_ear * (1.0 if EAR < EAR_min else 0.0)
+#             prob_open  = weight_lstm * prob_open  + weight_ear * (1.0 if EAR >= EAR_partial else 0.0)
+#             prob_yawn  = weight_lstm * prob_yawn  + weight_ear * compute_yawn_ratio(lm, w, h)[0] * 1.75
+
+#             frame_closed = frame_closed + 1 if prob_close > adjusted_thresh else 0
+#             frame_partial = frame_partial + 1 if eye_status == "Partially Open" else 0
+#             consec_yawn = consec_yawn + 1 if prob_yawn > yawn_thresh else 0
+
+#             # --- Determine status ---
+#             if consec_yawn >= int(0.75 * FPS):  
+#                 # yawn lasting ~0.75 sec → Sleepy
+#                 status = "Sleepy"
+#             elif consec_yawn > 0 and eye_status in ["Partially Open", "Closed"]:
+#                 # ongoing yawn with partially open or closed eyes → Sleepy
+#                 status = "Sleepy"
+#             elif frame_partial >= sleepy_thresh:  
+#                 # partially open eyes lasting long → Sleepy
+#                 status = "Sleepy"
+#             elif frame_closed >= drowsy_thresh:
+#                 # eyes closed for long without yawn → Drowsy
+#                 status = "Drowsy"
+#             else:
+#                 # everything else → Normal
+#                 status = "Normal"
+
+#             for idx_group, col in zip([[33,160,158,133,153,144],[362,385,387,263,373,380],[0]], # mouth uses 0 as placeholder
+#                                     [(0,255,0),(0,255,0),(0,255,0)]):
+#                 if idx_group == [0]:  # mouth
+#                     x1,y1,x2,y2 = get_mouth_bbox(lm, w, h)
+#                 else:
+#                     x1,y1,x2,y2 = get_bbox(lm, idx_group, w, h, padding=10)
+#                 cv2.rectangle(frame,(x1,y1),(x2,y2),col,2)
+
+#                 # Display status
+#             cv2.putText(frame, f"Status: {status}", (10,40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, get_status_color(status), 2)
+#             cv2.putText(frame,f"Eye: {eye_status}",(10,70),cv2.FONT_HERSHEY_SIMPLEX,0.7,(255,255,255),2)
+#             cv2.putText(frame,f"Open={prob_open:.2f} Close={prob_close:.2f} Yawn={prob_yawn:.2f}",(10,100),cv2.FONT_HERSHEY_SIMPLEX,0.6,(255,255,255),2)
+
+#             if status != prev_status:
+#                 print(f"[Frame {frame_count}] Status change: {prev_status} -> {status}")
+#                 prev_status = status
+            
+#             # After computing pitch, yaw, roll
+#             cv2.putText(frame, f"Pitch={pitch:.1f} Yaw={yaw:.1f} Roll={roll:.1f}",
+#                         (10, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,255,0), 2)
+
+#         else:
+#             cv2.putText(frame,"No face detected",(50,50),cv2.FONT_HERSHEY_SIMPLEX,1.0,(0,0,255),2)
+
+#         cv2.imshow("Drowsiness Detection (LSTM)", frame)
+#         if cv2.waitKey(1) & 0xFF == ord('q'): break
+
+# cap.release()
+# cv2.destroyAllWindows()
+
+def is_bbox_valid_from_get_box(bbox, min_size=5):
+    x1, y1, x2, y2 = bbox
+    return (x2 - x1) > min_size and (y2 - y1) > min_size
+
+def is_valid_bbox(lm, indices, w, h, min_size=5):
+    try:
+        xs = [lm[i].x*w for i in indices]
+        ys = [lm[i].y*h for i in indices]
+        x_min, x_max = min(xs), max(xs)
+        y_min, y_max = min(ys), max(ys)
+        return (x_max - x_min) > min_size and (y_max - y_min) > min_size
+    except:
+        return False
+    
+# def is_occluded(frame, bbox, entropy_thresh=3.0):
+#     """Return True if region is likely occluded (uniform / hand / hair)."""
+#     x1, y1, x2, y2 = bbox
+#     roi = frame[y1:y2, x1:x2]
+#     if roi.size == 0:
+#         return True
+#     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+#     hist = cv2.calcHist([gray], [0], None, [256], [0,256])
+#     hist_norm = hist / hist.sum()
+#     entropy = -np.sum(hist_norm * np.log2(hist_norm + 1e-6))
+#     return entropy < entropy_thresh
+
+# def is_eye_really_open(frame, lm, indices, w, h, EAR_thresh=EAR_PARTIAL):
+#     x1, y1, x2, y2 = get_bbox(lm, indices, w, h)
+#     if not is_bbox_valid_from_get_box((x1, y1, x2, y2), min_size=8):
+#         return False, 0.0
+#     if is_occluded(frame, (x1, y1, x2, y2)):
+#         return False, 0.0
+#     EAR = eye_aspect_ratio(lm, indices, w, h)
+#     print(f"[DEBUG] EAR={EAR:.3f}, thresh={EAR_thresh}")
+#     return EAR > EAR_thresh, EAR
+
+# def is_mouth_really_open(frame, lm, w, h, yawn_thresh=0.08):
+#     x1, y1, x2, y2 = get_mouth_bbox(lm, w, h)
+#     if not is_bbox_valid_from_get_box((x1, y1, x2, y2), min_size=15):
+#         return False, 0.0
+#     if is_occluded(frame, (x1, y1, x2, y2)):
+#         return False, 0.0
+#     yawn_ratio = compute_yawn_ratio(lm, w, h)[0]
+#     print(f"[DEBUG] Yawn ratio={yawn_ratio:.3f}, thresh={yawn_thresh}")
+#     return yawn_ratio > yawn_thresh, yawn_ratio
+
+def is_occluded(frame, bbox, entropy_thresh=3.0, var_thresh=500.0):
+    """Return True if region is likely occluded (uniform, hand, hair)."""
+    x1, y1, x2, y2 = bbox
+    roi = frame[y1:y2, x1:x2]
+    if roi.size == 0:
+        return True
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    
+    # Entropy check
+    hist = cv2.calcHist([gray], [0], None, [256], [0,256])
+    hist_norm = hist / hist.sum()
+    entropy = -np.sum(hist_norm * np.log2(hist_norm + 1e-6))
+
+    # Variance check
+    variance = np.var(gray)
+
+    # Consider occluded if entropy is too low or variance too low
+    if entropy < entropy_thresh or variance < var_thresh:
+        return True
+    return False
+
+def compute_occlusion_score(frame, bbox, entropy_thresh=3.0, var_thresh=500.0):
+    """Return a score 0.0~1.0 indicating how occluded the region is (1.0 = fully occluded)."""
+    x1, y1, x2, y2 = bbox
+    roi = frame[y1:y2, x1:x2]
+    if roi.size == 0:
+        return 1.0  # fully occluded
+    
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    gray = cv2.equalizeHist(gray)  # normalize lighting
+
+    # Entropy check
+    hist = cv2.calcHist([gray], [0], None, [256], [0,256])
+    hist_norm = hist / hist.sum()
+    entropy = -np.sum(hist_norm * np.log2(hist_norm + 1e-6))
+
+    # Variance check
+    variance = np.var(gray)
+
+    # Occlusion score: 0 = visible, 1 = occluded
+    entropy_score = np.clip(1.0 - entropy / entropy_thresh, 0.0, 1.0)
+    var_score = np.clip(1.0 - variance / var_thresh, 0.0, 1.0)
+
+    return max(entropy_score, var_score)
+
+
+def is_eye_really_open(frame, lm, indices, w, h, EAR_thresh=EAR_PARTIAL):
+    x1, y1, x2, y2 = get_bbox(lm, indices, w, h)
+    if not is_bbox_valid_from_get_box((x1, y1, x2, y2), min_size=4):
+        return False, 0.0, 1.0  # fully invalid
+    
+    occlusion = compute_occlusion_score(frame, (x1, y1, x2, y2))
+    EAR = eye_aspect_ratio(lm, indices, w, h)
+    
+    # Soft validity: 1 - occlusion
+    validity = max(0.0, 1.0 - occlusion)
+    is_open = EAR > EAR_thresh and validity > 0.3  # still allow partial occlusion
+    
+    return is_open, EAR, validity
+
+
+def is_mouth_really_open(frame, lm, w, h, yawn_thresh=0.08):
+    x1, y1, x2, y2 = get_mouth_bbox(lm, w, h)
+    if not is_bbox_valid_from_get_box((x1, y1, x2, y2), min_size=6):
+        return False, 0.0, 1.0
+    
+    occlusion = compute_occlusion_score(frame, (x1, y1, x2, y2))
+    yawn_ratio = compute_yawn_ratio(lm, w, h)[0]
+
+    validity = max(0.0, 1.0 - occlusion)
+    is_open = yawn_ratio > yawn_thresh and validity > 0.3
+
+    return is_open, yawn_ratio, validity
+
+# def is_eye_really_open(frame, lm, indices, w, h, EAR_thresh=EAR_PARTIAL):
+#     x1, y1, x2, y2 = get_bbox(lm, indices, w, h)
+#     if not is_bbox_valid_from_get_box((x1, y1, x2, y2), min_size=8):
+#         return False, 0.0
+#     if is_occluded(frame, (x1, y1, x2, y2)):
+#         return False, 0.0
+#     EAR = eye_aspect_ratio(lm, indices, w, h)
+#     print(f"[DEBUG] EAR={EAR:.3f}, thresh={EAR_thresh}")
+#     return EAR > EAR_thresh, EAR
+
+
+# def is_mouth_really_open(frame, lm, w, h, yawn_thresh=0.08):
+#     x1, y1, x2, y2 = get_mouth_bbox(lm, w, h)
+#     if not is_bbox_valid_from_get_box((x1, y1, x2, y2), min_size=15):
+#         return False, 0.0
+#     if is_occluded(frame, (x1, y1, x2, y2)):
+#         return False, 0.0
+#     yawn_ratio = compute_yawn_ratio(lm, w, h)[0]
+#     print(f"[DEBUG] Yawn ratio={yawn_ratio:.3f}, thresh={yawn_thresh}")
+#     return yawn_ratio > yawn_thresh, yawn_ratio
+
+cap = cv2.VideoCapture(0)
+with mp_face_mesh.FaceMesh(max_num_faces=1, refine_landmarks=True,
+                           min_detection_confidence=0.5, min_tracking_confidence=0.5) as face_mesh:
+
+    frame_count = 0
+    frame_closed = 0
+    frame_partial = 0
+    consec_yawn = 0
+    prev_status = "Normal"
+    last_probs = [0.0, 0.0, 0.0]
+    yawn_min = 0.03  # ignore tiny mouth openings
+    yawn_max = 0.10
+    yawn_thresh = 0.45  # only trigger for real yawns
+    dynamic_thresh = 0.4    # for EAR
+
+    EAR_MIN_CLOSED = 0.12
+    EAR_MAX_OPEN  = 0.28
+
+    # SLEEPY_SEC = 1.0
+    # DROWSY_SEC = 1.0
+
+    sleepy_thresh = int(1.0 * FPS) 
+    drowsy_thresh = int(1.0 * FPS)
+    # yawn_thresh = 0.5      
+
+    yawn_history = deque(maxlen=5)       
+
+    while cap.isOpened():
+        ret, frame = cap.read()
+        if not ret: break
+        frame_count += 1
+        frame = cv2.flip(frame, 1)
+        h, w = frame.shape[:2]
+        results = face_mesh.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+        pitch, yaw, roll = 0.0, 0.0, 0.0
+        status = "No face detected"
+        eye_status = "N/A"
+        prob_open, prob_close, prob_yawn = 0.0, 0.0, 0.0
+        is_left_eye_valid = False
+        is_right_eye_valid = False
+        is_mouth_valid = False
+
+        left_EAR = 0.0
+        right_EAR = 0.0
+
+        if results.multi_face_landmarks:
+            lm = results.multi_face_landmarks[0].landmark
+            left_eye_idx = [33,160,158,133,153,144]
+            right_eye_idx = [362,385,387,263,373,380]
+            # Eye and mouth existence
+            lx1, ly1, lx2, ly2 = get_bbox(lm, left_eye_idx, w, h)
+            rx1, ry1, rx2, ry2 = get_bbox(lm, right_eye_idx, w, h)
+            mx1, my1, mx2, my2 = get_mouth_bbox(lm, w, h)
+            # is_left_eye_valid = is_valid_bbox(lm, left_eye_idx, w, h, min_size=20)
+            # is_right_eye_valid = is_valid_bbox(lm, right_eye_idx, w, h, min_size=20)
+            # is_mouth_valid = is_valid_bbox(lm, MOUTH_INDICES, w, h, min_size=25)
+            is_left_eye_valid  = is_bbox_valid_from_get_box((lx1, ly1, lx2, ly2), min_size=5) and not is_occluded(frame, (lx1, ly1, lx2, ly2))
+            is_right_eye_valid = is_bbox_valid_from_get_box((rx1, ry1, rx2, ry2), min_size=5) and not is_occluded(frame, (rx1, ry1, rx2, ry2))
+            is_mouth_valid     = is_bbox_valid_from_get_box((mx1, my1, mx2, my2), min_size=8) and not is_occluded(frame, (mx1, my1, mx2, my2))
+
+
+            if is_left_eye_valid and is_right_eye_valid and is_mouth_valid:
+                # --- LSTM + EAR + Yawn 综合计算 ---
+                features = extract_features_debug(frame, lm, w, h)
+                SEQ_BUFFER.append(features)
+
+                weight_lstm = 0.4
+                weight_ear  = 0.6
+
+                if len(SEQ_BUFFER) == SEQUENCE_LENGTH:
+                    seq = np.array(SEQ_BUFFER)[None, ...]
+                    probs = lstm_model.predict(seq, verbose=0)[0]
+                else:
+                    probs = last_probs
+                last_probs = probs
+
+                prob_open, prob_close, prob_yawn = probs
+                pitch, yaw, roll = get_head_pitch_yaw_roll(lm, w, h)
+
+                EAR = (eye_aspect_ratio(lm, left_eye_idx, w, h) +
+                    eye_aspect_ratio(lm, right_eye_idx, w, h)) / 2.0
+                yawn_ratio = compute_yawn_ratio(lm, w, h)[0]
+
+                ear_norm = np.clip((EAR - EAR_MIN_CLOSED) / (EAR_MAX_OPEN - EAR_MIN_CLOSED), 0, 1)
+                ear_close_prob = 1.0 - ear_norm
+                ear_open_prob  = ear_norm
+
+                yawn_history.append(yawn_ratio)
+                yawn_smoothed = np.mean(yawn_history)
+                yawn_ratio_clamped = np.clip(yawn_smoothed, yawn_min, yawn_max)
+                yawn_scaled = (yawn_ratio_clamped - yawn_min)/(yawn_max - yawn_min)
+
+                prob_close = weight_lstm * prob_close + weight_ear * ear_close_prob
+                prob_open  = weight_lstm * prob_open  + weight_ear * ear_open_prob
+                prob_yawn  = weight_lstm * prob_yawn  + weight_ear * yawn_scaled
+
+                if EAR < EAR_MIN_CLOSED:
+                    eye_status = "Closed"
+                elif EAR < EAR_PARTIAL:
+                    eye_status = "Partially Open"
+                else:
+                    eye_status = "Open"
+
+                frame_closed = frame_closed + 1 if prob_close > 0.85 else max(0, frame_closed-1)
+                frame_partial = frame_partial + 1 if eye_status=="Partially Open" else max(0, frame_partial-1)
+                # consec_yawn = consec_yawn + 1 if prob_yawn > yawn_thresh else max(0, consec_yawn-1)
+
+                # Only increment once per frame based on combined logic
+                if prob_yawn > yawn_thresh or yawn_scaled > yawn_thresh or eye_status in ["Partially Open", "Closed"]:
+                    consec_yawn += 1
+                else:
+                    consec_yawn = max(0, consec_yawn - 1)
+
+                print(f"[DEBUG] left_eye_valid={is_left_eye_valid}, right_eye_valid={is_right_eye_valid}, mouth_valid={is_mouth_valid}")
+                print(f"EAR={EAR:.3f}, eye_status={eye_status}, prob_close={prob_close:.2f}")
+                print(f"yawn_ratio={yawn_ratio:.3f}, yawn_scaled={yawn_scaled:.2f}, consec_yawn={consec_yawn}")
+                print(f"frame_closed={frame_closed}, frame_partial={frame_partial}")
+
+                # if yawn_scaled > yawn_thresh or eye_status in ["Partially Open", "Closed"]:
+                #     consec_yawn += 1
+                # else:
+                #     consec_yawn = max(0, consec_yawn - 1)
+
+                if consec_yawn >= int(0.65 * FPS):
+                    status = "Sleepy"
+                elif frame_partial >= sleepy_thresh:
+                    status = "Sleepy"
+                elif frame_closed >= drowsy_thresh:
+                    status = "Drowsy"
+                else:
+                    status = "Normal"
+
+            else:
+                if is_left_eye_valid and is_right_eye_valid:
+                    left_open, left_EAR = is_eye_really_open(frame, lm, left_eye_idx, w, h)
+                    right_open, right_EAR = is_eye_really_open(frame, lm, right_eye_idx, w, h)
+                    EAR = (left_EAR + right_EAR)/2
+                    eye_status = "Closed" if EAR < EAR_MIN_CLOSED else "Partially Open" if EAR < EAR_PARTIAL else "Open"
+                else:
+                    EAR = 0.0
+                    eye_status = "N/A"
+
+                if is_mouth_valid:
+                    mouth_open, yawn_ratio = is_mouth_really_open(frame, lm, w, h, yawn_thresh)
+                else:
+                    mouth_open = False
+                    yawn_ratio = 0.0
+
+                status = "Incomplete face detected"
+                SEQ_BUFFER.clear()
+                frame_closed = frame_partial = consec_yawn = 0
+                prob_open = prob_close = prob_yawn = 0.0
+
+            if is_left_eye_valid:
+                x1, y1, x2, y2 = get_bbox(lm, left_eye_idx, w, h)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (0,255,0), 2)
+            if is_right_eye_valid:
+                x1, y1, x2, y2 = get_bbox(lm, right_eye_idx, w, h)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (0,255,0), 2)
+            if is_mouth_valid:
+                x1, y1, x2, y2 = get_mouth_bbox(lm, w, h)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (0,255,0), 2)
+            
+                # Draw bounding boxes
+                # for idx_group, col in zip([[33,160,158,133,153,144], [362,385,387,263,373,380], [0]],
+                #                         [(0,255,0),(0,255,0),(0,255,0)]):
+                #     if idx_group == [0]:
+                #         x1,y1,x2,y2 = get_mouth_bbox(lm, w, h)
+                #     else:
+                #         x1,y1,x2,y2 = get_bbox(lm, idx_group, w, h, padding=10)
+                #     cv2.rectangle(frame,(x1,y1),(x2,y2),col,2)
+
+            # Display info
+            cv2.putText(frame, f"Status: {status}", (10,40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, get_status_color(status), 2)
+            cv2.putText(frame,f"Eye: {eye_status}",(10,70),cv2.FONT_HERSHEY_SIMPLEX,0.7,(255,255,255),2)
+            cv2.putText(frame,f"Open={prob_open:.2f} Close={prob_close:.2f} Yawn={prob_yawn:.2f}",(10,100),cv2.FONT_HERSHEY_SIMPLEX,0.6,(255,255,255),2)
+            cv2.putText(frame, f"Pitch={pitch:.1f} Yaw={yaw:.1f} Roll={roll:.1f}",(10, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,255,0), 2)
+            cv2.putText(frame, f"Mouth Detected: {is_mouth_valid}", (10,160), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200,200,0),2)
+            cv2.putText(frame, f"Eyes Detected: {is_left_eye_valid and is_right_eye_valid}", (10,190), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200,200,0),2)
+
+            if status != prev_status:
+                print(f"[Frame {frame_count}] Status change: {prev_status} -> {status}")
+                prev_status = status
+
+        else:
+            cv2.putText(frame,"No face detected",(50,50),cv2.FONT_HERSHEY_SIMPLEX,1.0,(0,0,255),2)
+
+        cv2.imshow("Drowsiness Detection (LSTM)", frame)
+        if cv2.waitKey(1) & 0xFF == ord('q'): break
+
+cap.release()
+cv2.destroyAllWindows()

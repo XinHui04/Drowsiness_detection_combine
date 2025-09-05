@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Drowsiness Detection</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background-color: #f1f6f9;
+            color: #333;
+            margin: 0;
+            padding: 0;
+        }
+
+        header, footer {
+            background-color: #0f2c59;
+            color: white;
+            padding: 30px 30px;
+        }
+
+        main {
+            max-width: 700px;
+            height: calc(100vh - 350px); /* Adjust based on header + footer height */
+            margin: 0 auto;
+            padding: 40px 20px;
+            text-align: center;
+            display: flex;
+            justify-content: center; /* center horizontally */
+            align-items: center;     /* center vertically */
+            flex-direction: column;
+        }
+
+        h1, h2, h3 {
+            margin: 0 0 20px;
+        }
+
+        h2, h3 {
+            color: #0f2c59;
+        }
+
+        button {
+            padding: 12px 24px;
+            background-color: #0f2c59;
+            color: white;
+            border: none;
+            cursor: pointer;
+            font-size: 16px;
+            border-radius: 5px;
+            transition: background-color 0.3s ease;
+        }
+
+        button:hover {
+            background-color: #1851a5;
+        }
+
+        a {
+            color: #1851a5;
+            text-decoration: none;
+        }
+
+        a:hover {
+            text-decoration: underline;
+        }
+
+        .section {
+            margin-top: 40px;
+        }
+
+        .about {
+            background-color: #e3edf7;
+            padding: 25px;
+            border-radius: 10px;
+            margin-top: 40px;
+            text-align: left;
+        }
+
+        footer {
+            text-align: center;
+            margin-top: 60px;
+        }
+    </style>
+</head>
+<body>
+
+    <header>
+        <h1>Drowsiness Detection System</h1>
+    </header>
+
+    <main>
+        <div class="section">
+            <h2>Real-Time Detection</h2>
+            <div class="video-container">
+                <!-- Embed the realtime MJPEG stream -->
+                <a href="{{ url_for('run_standalone') }}">
+                    <button type="button">Launch Real-Time Detection</button>
+                </a>                
+            </div>
+        </div>
+        <div class="about">
+            <h2>About This Project</h2>
+            <p>
+                This system uses computer vision and deep learning (LSTM) to detect drowsiness in real time or from uploaded videos.
+                It analyzes facial features like eye closure, yawning, and head position to determine if a person is alert, sleepy, or drowsy.
+                Ideal for applications such as driver safety monitoring, this tool is powered by Mediapipe and TensorFlow.
+            </p>
+        </div>
+    </main>
+
+    <footer>
+        <p>&copy; 2025 Drowsiness Detection Project | Built with Mediapipe & TensorFlow</p>
+    </footer>
+
+</body>
+</html>
