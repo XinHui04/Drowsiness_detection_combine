@@ -1,7 +1,7 @@
 task: detect
 mode: train
 model: yolov8n.pt
-data: data.yaml
+data: combined\data.yaml
 epochs: 15
 time: null
 patience: 10
@@ -102,4 +102,4 @@ auto_augment: randaugment
 erasing: 0.4
 cfg: null
 tracker: botsort.yaml
-save_dir: runs\detect\yolo_drowsiness
+save_dir: C:\Users\VICTUS\Downloads\YOLO\runs\detect\yolo_drowsiness

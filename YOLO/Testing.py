@@ -1,26 +1,35 @@
+import os
 import cv2
 import numpy as np
 from playsound import playsound
 from threading import Thread
 from ultralytics import YOLO
 
-# YOLO Details
-YOLO_MODEL_PATH = "YOLO_Drowsiness_detection.pt"
-ALARM_SOUND = "data/alarm.mp3"
+# === Configuration ===
+YOLO_MODEL_PATH = "best.onnx"  # Path to your ONNX model
+ALARM_SOUND = "data/alarm.mp3"                      # Path to your alarm sound
 EYE_CLOSED_CLASS = "Closed-Eye"
 EYE_OPEN_CLASS = "Open-Eye"
 YAWN_CLASS = "Yawn"
+# UPDATE LABELS TO MATCH YOUR TRAINING ORDER/COUNT!
+LABELS = [EYE_CLOSED_CLASS, EYE_OPEN_CLASS, YAWN_CLASS]
+
 EYE_FRAMES_THRESHOLD = 10
 YAWN_FRAMES_THRESHOLD = 10
 
-LABELS = [EYE_CLOSED_CLASS, EYE_OPEN_CLASS, YAWN_CLASS]
-
-# Load YOLO model
+# === Load YOLO ONNX model ===
 model = YOLO(YOLO_MODEL_PATH)
 
 def start_alarm(sound):
-    playsound(sound)
+    if os.path.exists(sound):
+        try:
+            playsound(sound)
+        except Exception as e:
+            print(f"[ALARM] Error playing sound: {e}")
+    else:
+        print(f"[ALARM] Sound file not found: {sound}")
 
+# === Main Loop ===
 cap = cv2.VideoCapture(0)
 eye_closed_count = 0
 yawn_count = 0
@@ -32,25 +41,35 @@ while True:
     if not ret:
         break
 
-    height, width = frame.shape[:2]
     # YOLO expects RGB
     rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-    # Inference
-    results = model(rgb_frame)[0]  # results is ultralytics.engine.results.Results object
+    # ONNX inference (use model.predict)
+    results_list = model.predict(rgb_frame)
+    results = results_list[0]  # get the first (and only) result
 
     left_eye_status = None
     right_eye_status = None
     mouth_status = "unknown"
-    face_status = None
 
     found_eyes = []
     found_yawn = False
 
-    # Loop over detections
+    detected_classes = []
+
+    # Loop over detections with class index safety
     for box in results.boxes:
-        cls_id = int(box.cls.cpu().numpy())
-        conf = float(box.conf.cpu().numpy())
+        cls_array = box.cls.cpu().numpy()
+        conf_array = box.conf.cpu().numpy()
+        # Safe extraction as scalar
+        cls_id = int(cls_array.item() if cls_array.size == 1 else cls_array[0])
+        conf = float(conf_array.item() if conf_array.size == 1 else conf_array[0])
+        detected_classes.append(cls_id)
+
+        if cls_id < 0 or cls_id >= len(LABELS):
+            print(f"[WARNING] Detected class {cls_id} not in LABELS. Skipping.")
+            continue
+
         label = LABELS[cls_id]
         x1, y1, x2, y2 = map(int, box.xyxy[0].cpu().numpy())
         
@@ -71,13 +90,16 @@ while True:
         elif label == YAWN_CLASS:
             found_yawn = True
 
+    # Print any unknown classes for debugging
+    if any(c < 0 or c >= len(LABELS) for c in detected_classes):
+        print(f"[DEBUG] Detected classes (some unknown): {detected_classes}")
+
     # Determine status
     if found_eyes.count("closed") >= 2:
         left_eye_status = right_eye_status = "closed"
     elif found_eyes.count("opened") >= 2:
         left_eye_status = right_eye_status = "opened"
     elif found_eyes:
-        # If only one detected, assume both same
         left_eye_status = right_eye_status = found_eyes[0]
     else:
         left_eye_status = right_eye_status = "unknown"
