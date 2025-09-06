@@ -5,7 +5,7 @@ import cv2
 import mediapipe as mp
 from sklearn.model_selection import train_test_split
 from tensorflow.keras.models import Sequential, load_model
-from tensorflow.keras.layers import LSTM, Dense, Dropout
+from tensorflow.keras.layers import Input, LSTM, Dense, Dropout
 from tensorflow.keras.utils import to_categorical
 from tensorflow.keras.optimizers import Adam
 from tensorflow.keras.callbacks import EarlyStopping
@@ -13,7 +13,9 @@ from sklearn.metrics import confusion_matrix, classification_report
 from sklearn.utils import class_weight
 
 # Config
-DATA_DIR = "/Users/kaiying/Desktop/drowsy2/Drowsiness-Detection-2/"
+# DATA_DIR = "/Users/kaiying/Desktop/drowsy2/Drowsiness-Detection-2/"
+DATA_DIR = "/Users/Jia Shin/Downloads/drowsy2 2/drowsy2/Drowsiness-Detection-2/"
+
 CLASSES = ["Closed-Eye", "Open-Eye", "Yawn"]
 
 LEFT_EYE_IDX  = [33, 160, 158, 133, 153, 144]
@@ -323,8 +325,16 @@ X_valid, X_test, y_valid, y_test = train_test_split(X_temp, y_temp, test_size=0.
 # Build LSTM model
 FEATURES = X_seq.shape[2]
 
+# model = Sequential([
+#     LSTM(64, return_sequences=True, input_shape=(SEQUENCE_LENGTH, FEATURES)),
+#     Dropout(0.5),
+#     LSTM(16),
+#     Dense(len(CLASSES), activation="softmax")
+# ])
+
 model = Sequential([
-    LSTM(64, return_sequences=True, input_shape=(SEQUENCE_LENGTH, FEATURES)),
+    Input(shape=(SEQUENCE_LENGTH, FEATURES)),
+    LSTM(64, return_sequences=True),
     Dropout(0.5),
     LSTM(16),
     Dense(len(CLASSES), activation="softmax")
@@ -361,11 +371,13 @@ print("Valid samples:", len(X_valid))
 print("Test samples:", len(X_test))
 
 # Save model
-model.save("models/model.h5")
-print("Model saved as model.h5")
+# model.save("models/model.h5")
+model.save("models/model.keras")
+print("Model saved as model.keras")
 
 # Load model
-model = load_model("models/model.h5")
+# model = load_model("models/model.h5")
+model = load_model("models/model.keras")
 print("Model loaded!")
 
 # Evaluate model
@@ -427,7 +439,8 @@ def predict_image(image_path):
     cv2.waitKey(0)
     cv2.destroyAllWindows()
 
-TEST_FOLDER = "/Users/kaiying/Desktop/drowsy2/Drowsiness-Detection-2/test"
+# TEST_FOLDER = "/Users/kaiying/Desktop/drowsy2/Drowsiness-Detection-2/test"
+TEST_FOLDER = "C:/Users/Jia Shin/Downloads/drowsy2 2/drowsy2/Drowsiness-Detection-2/test"
 for filename in os.listdir(TEST_FOLDER):
     if filename.lower().endswith((".png", ".jpg", ".jpeg")):
         image_path = os.path.join(TEST_FOLDER, filename)
