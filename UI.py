@@ -554,8 +554,8 @@ def draw_status(frame, left_eye, right_eye, mouth, open_prob, close_prob, yawn_p
 
 # ======= InfoPanel and CameraWidget (unchanged, from previous) =======
 class InfoPanel(QLabel):
-    def _init_(self):
-        super()._init_()
+    def __init__(self):
+        super().__init__()
         self.setMinimumWidth(350)
         self.setStyleSheet(
             "background-color: white; border: 1px solid #333; padding: 16px;"
@@ -566,7 +566,7 @@ class InfoPanel(QLabel):
     def set_info(self, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose):
         color = {"Normal": "#4CAF50", "Sleepy": "#FFC107", "Drowsy": "#F44336"}.get(status, "#333")
         title = f"<span style='font-size:22px;font-weight:600;color:{color};'>Drowsiness Detector</span>"
-        if head_pose is None or not hasattr(head_pose, "_getitem_"):
+        if head_pose is None or not hasattr(head_pose, "__getitem__"):
             head_pose = (0.0, 0.0, 0.0)
         html = (
             f"{title}"
@@ -584,8 +584,8 @@ class InfoPanel(QLabel):
         self.setText(html)
 
 class CameraWidget(QLabel):
-    def _init_(self):
-        super()._init_()
+    def __init__(self):
+        super().__init__()
         self.setFixedSize(640, 480)
         self.setStyleSheet("border: 2px solid #333; background: #222;")
         self.setAlignment(Qt.AlignCenter)
@@ -603,8 +603,8 @@ class DetectionThread(QThread):
     update_status = pyqtSignal(str)
     update_info = pyqtSignal(object, object, object, object, float, float, float, object)
     update_frame = pyqtSignal(np.ndarray)
-    def _init_(self, model_func, input_type, model, input_path=None):
-        super()._init_()
+    def __init__(self, model_func, input_type, model, input_path=None):
+        super().__init__()
         self.model_func = model_func
         self.model = model
         self.input_type = input_type
@@ -668,8 +668,8 @@ class DetectionThread(QThread):
 
 # ============= MainWindow =============
 class MainWindow(QMainWindow):
-    def _init_(self):
-        super()._init_()
+    def __init__(self):
+        super().__init__()
         self.setWindowTitle("Drowsiness Detection System")
         self.setGeometry(100, 100, 1100, 650)
         self.setStyleSheet("background-color: #f8f8f8; font-family: Arial;")
@@ -806,7 +806,7 @@ class MainWindow(QMainWindow):
         self.thread.update_info.connect(self.info_panel.set_info)
         self.thread.start()
 
-if _name_ == "_main_":
+if __name__ == "__main__":
     app = QApplication(sys.argv)
     window = MainWindow()
     window.show()
