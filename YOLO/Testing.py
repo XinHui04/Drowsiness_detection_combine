@@ -4,21 +4,22 @@ import numpy as np
 from playsound import playsound
 from threading import Thread
 from ultralytics import YOLO
+import mediapipe as mp
+import math
 
 # === Configuration ===
-YOLO_MODEL_PATH = "best.onnx"  # Path to your ONNX model
-ALARM_SOUND = "data/alarm.mp3"                      # Path to your alarm sound
+YOLO_MODEL_PATH = "YOLO_Drowsiness_Detection.onnx"
+ALARM_SOUND = "data/alarm.mp3"
 EYE_CLOSED_CLASS = "Closed-Eye"
 EYE_OPEN_CLASS = "Open-Eye"
 YAWN_CLASS = "Yawn"
-# UPDATE LABELS TO MATCH YOUR TRAINING ORDER/COUNT!
 LABELS = [EYE_CLOSED_CLASS, EYE_OPEN_CLASS, YAWN_CLASS]
-
 EYE_FRAMES_THRESHOLD = 10
 YAWN_FRAMES_THRESHOLD = 10
+FPS = 30
 
-# === Load YOLO ONNX model ===
-model = YOLO(YOLO_MODEL_PATH)
+def get_status_color(status):
+    return {"Normal": (0,255,0), "Sleepy": (0,255,255), "Drowsy": (0,0,255)}.get(status, (0,255,0))
 
 def start_alarm(sound):
     if os.path.exists(sound):
@@ -29,134 +30,157 @@ def start_alarm(sound):
     else:
         print(f"[ALARM] Sound file not found: {sound}")
 
-# === Main Loop ===
+def get_head_pitch_yaw_roll(lm, w, h):
+    nose = np.array([lm[1].x*w, lm[1].y*h])
+    left_eye = np.array([lm[33].x*w, lm[33].y*h])
+    right_eye = np.array([lm[263].x*w, lm[263].y*h])
+    eye_line = right_eye - left_eye
+    roll = math.atan2(eye_line[1], eye_line[0]) * 180 / math.pi
+    yaw = math.atan2(nose[0] - (left_eye[0]+right_eye[0])/2,
+                     eye_line[0] if eye_line[0]!=0 else 1e-6) * 180 / math.pi
+    pitch = math.atan2(nose[1] - (left_eye[1]+right_eye[1])/2,
+                       eye_line[1] if eye_line[1]!=0 else 1e-6) * 180 / math.pi
+    return pitch, yaw, roll
+
+# === Load YOLO ONNX model ===
+model = YOLO(YOLO_MODEL_PATH)
+mp_face_mesh = mp.solutions.face_mesh
+
 cap = cv2.VideoCapture(0)
 eye_closed_count = 0
 yawn_count = 0
 eye_and_yawn_count = 0
 alarm_on = False
+prev_status = "Normal"
 
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        break
+# For head pose, use MediaPipe
+with mp_face_mesh.FaceMesh(max_num_faces=1, refine_landmarks=True,
+                           min_detection_confidence=0.5, min_tracking_confidence=0.5) as face_mesh:
 
-    # YOLO expects RGB
-    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
 
-    # ONNX inference (use model.predict)
-    results_list = model.predict(rgb_frame)
-    results = results_list[0]  # get the first (and only) result
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        h, w = frame.shape[:2]
 
-    left_eye_status = None
-    right_eye_status = None
-    mouth_status = "unknown"
+        # YOLO inference
+        results_list = model.predict(rgb_frame)
+        results = results_list[0]
 
-    found_eyes = []
-    found_yawn = False
+        # MediaPipe face mesh for head pose
+        head_pose = "Pitch=0 Yaw=0 Roll=0"
+        pitch = yaw = roll = 0
+        mp_results = face_mesh.process(rgb_frame)
+        if mp_results.multi_face_landmarks:
+            lm = mp_results.multi_face_landmarks[0].landmark
+            pitch, yaw, roll = get_head_pitch_yaw_roll(lm, w, h)
+            head_pose = f"Pitch={pitch:.1f} Yaw={yaw:.1f} Roll={roll:.1f}"
 
-    detected_classes = []
+        left_eye_status = None
+        right_eye_status = None
+        mouth_status = "unknown"
+        found_eyes = []
+        found_yawn = False
+        detected_classes = []
+        open_probs, close_probs, yawn_probs = [], [], []
 
-    # Loop over detections with class index safety
-    for box in results.boxes:
-        cls_array = box.cls.cpu().numpy()
-        conf_array = box.conf.cpu().numpy()
-        # Safe extraction as scalar
-        cls_id = int(cls_array.item() if cls_array.size == 1 else cls_array[0])
-        conf = float(conf_array.item() if conf_array.size == 1 else conf_array[0])
-        detected_classes.append(cls_id)
+        # Loop over YOLO detections
+        for box in results.boxes:
+            cls_array = box.cls.cpu().numpy()
+            conf_array = box.conf.cpu().numpy()
+            cls_id = int(cls_array.item() if cls_array.size == 1 else cls_array[0])
+            conf = float(conf_array.item() if conf_array.size == 1 else conf_array[0])
+            detected_classes.append(cls_id)
+            if cls_id < 0 or cls_id >= len(LABELS):
+                continue
+            label = LABELS[cls_id]
+            x1, y1, x2, y2 = map(int, box.xyxy[0].cpu().numpy())
 
-        if cls_id < 0 or cls_id >= len(LABELS):
-            print(f"[WARNING] Detected class {cls_id} not in LABELS. Skipping.")
-            continue
+            # Draw bounding box - green:open, red:closed, blue:yawn
+            color = (0,255,0) if label == EYE_OPEN_CLASS else (0,0,255) if label == EYE_CLOSED_CLASS else (255,0,0)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            cv2.putText(frame, f"{label} {conf:.2f}", (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
 
-        label = LABELS[cls_id]
-        x1, y1, x2, y2 = map(int, box.xyxy[0].cpu().numpy())
-        
-        # Draw box
-        color = (0, 255, 0)
-        if label == EYE_CLOSED_CLASS:
-            color = (0, 0, 255)
-        elif label == YAWN_CLASS:
-            color = (255, 0, 0)
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-        cv2.putText(frame, f"{label} {conf:.2f}", (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+            # Probabilities for "Open", "Closed", "Yawn"
+            if label == EYE_CLOSED_CLASS:
+                found_eyes.append("closed")
+                close_probs.append(conf)
+            elif label == EYE_OPEN_CLASS:
+                found_eyes.append("opened")
+                open_probs.append(conf)
+            elif label == YAWN_CLASS:
+                found_yawn = True
+                yawn_probs.append(conf)
 
-        # Logic for drowsiness
-        if label == EYE_CLOSED_CLASS:
-            found_eyes.append("closed")
-        elif label == EYE_OPEN_CLASS:
-            found_eyes.append("opened")
-        elif label == YAWN_CLASS:
-            found_yawn = True
+        # Logic for drowsiness (similar to LSTM style)
+        if found_eyes.count("closed") >= 2:
+            left_eye_status = right_eye_status = "Closed"
+        elif found_eyes.count("opened") >= 2:
+            left_eye_status = right_eye_status = "Open"
+        elif found_eyes:
+            left_eye_status = right_eye_status = found_eyes[0].capitalize()
+        else:
+            left_eye_status = right_eye_status = "Unknown"
 
-    # Print any unknown classes for debugging
-    if any(c < 0 or c >= len(LABELS) for c in detected_classes):
-        print(f"[DEBUG] Detected classes (some unknown): {detected_classes}")
+        if found_yawn:
+            mouth_status = "Yawn"
+        else:
+            mouth_status = "Closed"
 
-    # Determine status
-    if found_eyes.count("closed") >= 2:
-        left_eye_status = right_eye_status = "closed"
-    elif found_eyes.count("opened") >= 2:
-        left_eye_status = right_eye_status = "opened"
-    elif found_eyes:
-        left_eye_status = right_eye_status = found_eyes[0]
-    else:
-        left_eye_status = right_eye_status = "unknown"
+        # Drowsiness logic for status (like LSTM)
+        if left_eye_status == "Closed" and right_eye_status == "Closed":
+            eye_closed_count += 1
+        else:
+            eye_closed_count = 0
+        if found_yawn:
+            yawn_count += 1
+        else:
+            yawn_count = 0
+        if (left_eye_status == "Closed" and right_eye_status == "Closed" and found_yawn):
+            eye_and_yawn_count += 1
+        else:
+            eye_and_yawn_count = 0
 
-    if found_yawn:
-        mouth_status = "yawn"
-    else:
-        mouth_status = "closed"
+        # Status decision (LSTM style)
+        if eye_and_yawn_count >= int(0.65 * FPS):
+            overall_status = "Sleepy"
+        elif yawn_count >= YAWN_FRAMES_THRESHOLD:
+            overall_status = "Sleepy"
+        elif eye_closed_count >= EYE_FRAMES_THRESHOLD:
+            overall_status = "Drowsy"
+        else:
+            overall_status = "Normal"
 
-    # Drowsiness logic
-    if left_eye_status == "closed" and right_eye_status == "closed":
-        eye_closed_count += 1
-    else:
-        eye_closed_count = 0
+        status_color = get_status_color(overall_status)
 
-    if found_yawn:
-        yawn_count += 1
-    else:
-        yawn_count = 0
+        # --- Display info (match LSTM UI) ---
+        # Status (big & colored)
+        cv2.putText(frame, f"Status: {overall_status}", (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, status_color, 2)
+        # Eye status
+        cv2.putText(frame, f"Eye: {left_eye_status}", (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
+        # Probabilities
+        open_prob = np.mean(open_probs) if open_probs else 0
+        close_prob = np.mean(close_probs) if close_probs else 0
+        yawn_prob = np.mean(yawn_probs) if yawn_probs else 0
+        cv2.putText(frame, f"Open={open_prob:.2f} Close={close_prob:.2f} Yawn={yawn_prob:.2f}", (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,255,255), 2)
+        # Head pose
+        cv2.putText(frame, head_pose, (10, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,255,0), 2)
 
-    if (left_eye_status == "closed" and right_eye_status == "closed" and found_yawn):
-        eye_and_yawn_count += 1
-    else:
-        eye_and_yawn_count = 0
+        # Alarm logic
+        if overall_status in ["Sleepy", "Drowsy"]:
+            if not alarm_on:
+                alarm_on = True
+                t = Thread(target=start_alarm, args=(ALARM_SOUND,))
+                t.daemon = True
+                t.start()
+        else:
+            alarm_on = False
 
-    if (
-        eye_closed_count >= EYE_FRAMES_THRESHOLD or
-        yawn_count >= YAWN_FRAMES_THRESHOLD or
-        eye_and_yawn_count >= EYE_FRAMES_THRESHOLD
-    ):
-        overall_status = "Drowsiness Alert!"
-        status_color = (0, 0, 255)
-        if not alarm_on:
-            alarm_on = True
-            t = Thread(target=start_alarm, args=(ALARM_SOUND,))
-            t.daemon = True
-            t.start()
-    else:
-        overall_status = "Normal"
-        status_color = (0, 255, 0)
-        alarm_on = False
-
-    # --- Labels at top left ---
-    label_y = 30
-    label_gap = 35
-    left_label = f"Left Eye: {left_eye_status if left_eye_status else 'unknown'}"
-    right_label = f"Right Eye: {right_eye_status if right_eye_status else 'unknown'}"
-    mouth_label = f"Mouth: {mouth_status}"
-    status_label = f"Status: {overall_status}"
-
-    labels_to_draw = [left_label, right_label, mouth_label, status_label]
-    for i, label in enumerate(labels_to_draw):
-        cv2.putText(frame, label, (10, label_y + i*label_gap), cv2.FONT_HERSHEY_COMPLEX, 0.8, (0, 255, 255), 2)
-
-    cv2.imshow("Drowsiness Detector (YOLO)", frame)
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        break
+        cv2.imshow("Drowsiness Detection (YOLO)", frame)
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            break
 
 cap.release()
 cv2.destroyAllWindows()
