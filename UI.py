@@ -46,14 +46,23 @@ OUTER_LIPS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375,
                318, 324, 308, 78]
 
 def get_bbox(landmarks, indices, w, h, padding=5):
-    points = [(int(landmarks[i].x*w), int(landmarks[i].y*h)) for i in indices]
+    # If landmarks has attribute "landmark", use it (CNN)
+    if hasattr(landmarks, "landmark"):
+        data = landmarks.landmark
+    else:
+        data = landmarks
+    points = [(int(data[i].x * w), int(data[i].y * h)) for i in indices]
     x_coords, y_coords = [p[0] for p in points], [p[1] for p in points]
     x_min, y_min, x_max, y_max = min(x_coords), min(y_coords), max(x_coords), max(y_coords)
     return max(0, x_min-padding), max(0, y_min-padding), min(w, x_max+padding), min(h, y_max+padding)
 
 def get_mouth_bbox(lm, w, h, padding_top=15, padding_bottom=8, padding_side=10):
-    all_indices = INNER_LIPS + OUTER_LIPS
-    points = [(int(lm[i].x*w), int(lm[i].y*h)) for i in all_indices]
+    # Accepts either .landmark (CNN) or list (LSTM)
+    if hasattr(lm, "landmark"):
+        data = lm.landmark
+    else:
+        data = lm
+    points = [(int(data[i].x*w), int(data[i].y*h)) for i in INNER_LIPS+OUTER_LIPS]
     xs = [p[0] for p in points]
     ys = [p[1] for p in points]
     x1, x2 = max(0, min(xs)-padding_side), min(w, max(xs)+padding_side)
@@ -68,15 +77,23 @@ def preprocess_eye(frame, bbox):
     return eye.flatten().astype("float32") / 255.0
 
 def preprocess_mouth(landmarks, w, h, indices):
+    if hasattr(landmarks, "landmark"):
+        data = landmarks.landmark
+    else:
+        data = landmarks
     feat = []
     for i in indices:
-        feat.extend([landmarks[i].x, landmarks[i].y])
+        feat.extend([data[i].x, data[i].y])
     arr = np.zeros(1024, dtype="float32")
     arr[:len(feat)] = feat
     return arr
 
 def eye_aspect_ratio(lm, idx, w, h):
-    p = [(int(lm[i].x*w), int(lm[i].y*h)) for i in idx]
+    if hasattr(lm, "landmark"):
+        data = lm.landmark
+    else:
+        data = lm
+    p = [(int(data[i].x*w), int(data[i].y*h)) for i in idx]
     A = np.linalg.norm(np.array(p[1])-np.array(p[5]))
     B = np.linalg.norm(np.array(p[2])-np.array(p[4]))
     C = np.linalg.norm(np.array(p[0])-np.array(p[3]))
@@ -84,22 +101,30 @@ def eye_aspect_ratio(lm, idx, w, h):
 
 def compute_yawn_ratio(lm, w, h):
     try:
+        if hasattr(lm, "landmark"):
+            data = lm.landmark
+        else:
+            data = lm
         verticals = [
-            abs((lm[13].y - lm[14].y)*h),
-            abs((lm[17].y - lm[18].y)*h),
-            abs((lm[82].y - lm[312].y)*h)
+            abs((data[13].y - data[14].y)*h),
+            abs((data[17].y - data[18].y)*h),
+            abs((data[82].y - data[312].y)*h)
         ]
-        left = lm[61].x * w
-        right = lm[291].x * w
+        left = data[61].x * w
+        right = data[291].x * w
         horizontal = max(abs(right-left), 1e-6)
         return np.array([np.mean(verticals)/horizontal], dtype=np.float32)
     except:
         return np.array([0.0], dtype=np.float32)
 
 def get_head_pitch_yaw_roll(lm, w, h):
-    nose = np.array([lm[1].x*w, lm[1].y*h])
-    left_eye = np.array([lm[33].x*w, lm[33].y*h])
-    right_eye = np.array([lm[263].x*w, lm[263].y*h])
+    if hasattr(lm, "landmark"):
+        data = lm.landmark
+    else:
+        data = lm
+    nose = np.array([data[1].x*w, data[1].y*h])
+    left_eye = np.array([data[33].x*w, data[33].y*h])
+    right_eye = np.array([data[263].x*w, data[263].y*h])
     eye_line = right_eye - left_eye
     roll = math.atan2(eye_line[1], eye_line[0]) * 180 / math.pi
     yaw = math.atan2(nose[0] - (left_eye[0]+right_eye[0])/2, eye_line[0] if eye_line[0]!=0 else 1e-6) * 180 / math.pi
@@ -142,6 +167,7 @@ def is_mouth_open(mouth_img):
         area = cv2.contourArea(max_cnt)
         return area > 100
     return False
+
 
 def run_yolo(frame, model):
     # (see previous cell for full content, unchanged)
@@ -384,6 +410,128 @@ def run_lstm(frame, model):
     return frame, overall_status, left_eye_status, right_eye_status, mouth_status, prob_open, prob_close, prob_yawn, (pitch, yaw, roll), lm
 
 def run_cnn(frame, model):
+    import mediapipe as mp
+    from keras.preprocessing.image import img_to_array
+    IMG_SIZE = 145
+    LABELS = ["Closed-Eye", "Open-Eye", "Yawn"]
+    EYE_CLOSED_CLASS = "Closed-Eye"
+    EYE_OPEN_CLASS = "Open-Eye"
+    YAWN_CLASS = "Yawn"
+    eye_closed_count = getattr(run_cnn, "eye_closed_count", 0)
+    yawn_count = getattr(run_cnn, "yawn_count", 0)
+    eye_and_yawn_count = getattr(run_cnn, "eye_and_yawn_count", 0)
+    alarm_on = getattr(run_cnn, "alarm_on", False)
+
+    mp_face_mesh = mp.solutions.face_mesh
+    face_mesh = mp_face_mesh.FaceMesh(static_image_mode=False, max_num_faces=1, refine_landmarks=True)
+    height, width = frame.shape[:2]
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    results = face_mesh.process(rgb_frame)
+    left_eye_status, right_eye_status, mouth_status, face_status = None, None, "unknown", None
+    open_prob = close_prob = yawn_prob = 0
+    pitch = yaw = roll = 0
+    landmarks = None
+    if results.multi_face_landmarks:
+        landmarks = results.multi_face_landmarks[0]
+        left_eye_indices = [33, 133, 160, 159, 158, 144, 145, 153, 154, 155]
+        right_eye_indices = [263, 362, 387, 386, 385, 373, 374, 380, 381, 382]
+
+        # Left eye
+        left_eye_img, _ = crop_eye(frame, landmarks, left_eye_indices, width, height)
+        if left_eye_img is not None and left_eye_img.size > 0:
+            try:
+                eye_img = cv2.resize(left_eye_img, (IMG_SIZE, IMG_SIZE))
+                eye_img = eye_img.astype('float32') / 255.0
+                eye_img = img_to_array(eye_img)
+                eye_img = np.expand_dims(eye_img, axis=0)
+                pred = model.predict(eye_img, verbose=0)
+                pred_label = LABELS[np.argmax(pred)]
+                if pred_label == EYE_CLOSED_CLASS:
+                    left_eye_status = "Closed"
+                    close_prob = float(pred[0][0])
+                elif pred_label == EYE_OPEN_CLASS:
+                    left_eye_status = "Open"
+                    open_prob = float(pred[0][1])
+                else:
+                    left_eye_status = "Unknown"
+            except:
+                left_eye_status = "Unknown"
+        # Right eye
+        right_eye_img, _ = crop_eye(frame, landmarks, right_eye_indices, width, height)
+        if right_eye_img is not None and right_eye_img.size > 0:
+            try:
+                eye_img = cv2.resize(right_eye_img, (IMG_SIZE, IMG_SIZE))
+                eye_img = eye_img.astype('float32') / 255.0
+                eye_img = img_to_array(eye_img)
+                eye_img = np.expand_dims(eye_img, axis=0)
+                pred = model.predict(eye_img, verbose=0)
+                pred_label = LABELS[np.argmax(pred)]
+                if pred_label == EYE_CLOSED_CLASS:
+                    right_eye_status = "Closed"
+                    close_prob = float(pred[0][0])
+                elif pred_label == EYE_OPEN_CLASS:
+                    right_eye_status = "Open"
+                    open_prob = float(pred[0][1])
+                else:
+                    right_eye_status = "Unknown"
+            except:
+                right_eye_status = "Unknown"
+        # Mouth
+        mouth_img, _ = crop_mouth(frame, landmarks, width, height)
+        mouth_open = is_mouth_open(mouth_img)
+        # Whole face crop for face_status
+        xs = [int(lm.x * width) for lm in landmarks.landmark]
+        ys = [int(lm.y * height) for lm in landmarks.landmark]
+        x_min = max(min(xs)-10, 0)
+        x_max = min(max(xs)+10, width)
+        y_min = max(min(ys)-10, 0)
+        y_max = min(max(ys)+10, height)
+        face_img = frame[y_min:y_max, x_min:x_max]
+        if face_img.size > 0:
+            try:
+                resized_face = cv2.resize(face_img, (IMG_SIZE, IMG_SIZE))
+                face_arr = resized_face.astype('float32') / 255.0
+                face_arr = img_to_array(face_arr)
+                face_arr = np.expand_dims(face_arr, axis=0)
+                pred = model.predict(face_arr, verbose=0)
+                face_status = LABELS[np.argmax(pred)]
+                yawn_prob = float(pred[0][2])
+            except:
+                face_status = "unknown"
+        if face_status == YAWN_CLASS or mouth_open:
+            mouth_status = "Yawn"
+        else:
+            mouth_status = "Closed"
+        # Drowsiness logic
+        if left_eye_status == "Closed" and right_eye_status == "Closed":
+            eye_closed_count += 1
+        else:
+            eye_closed_count = 0
+        if face_status == YAWN_CLASS or mouth_open:
+            yawn_count += 1
+        else:
+            yawn_count = 0
+        if (left_eye_status == "Closed" and right_eye_status == "Closed" and (face_status == YAWN_CLASS or mouth_open)):
+            eye_and_yawn_count += 1
+        else:
+            eye_and_yawn_count = 0
+        if (
+            eye_closed_count >= 10 or
+            yawn_count >= 10 or
+            eye_and_yawn_count >= 10
+        ):
+            overall_status = "Sleepy"
+        else:
+            overall_status = "Normal"
+        run_cnn.eye_closed_count = eye_closed_count
+        run_cnn.yawn_count = yawn_count
+        run_cnn.eye_and_yawn_count = eye_and_yawn_count
+    else:
+        left_eye_status = right_eye_status = "Unknown"
+        mouth_status = "Unknown"
+        overall_status = "Normal"
+    return frame, overall_status, left_eye_status, right_eye_status, mouth_status, open_prob, close_prob, yawn_prob, (pitch, yaw, roll), landmarks
+
     # Based on drowsiness_mouth_detector.py
     import mediapipe as mp
     from keras.preprocessing.image import img_to_array
