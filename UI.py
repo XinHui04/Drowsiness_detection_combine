@@ -173,8 +173,6 @@ def is_mouth_open(mouth_img):
 
 
 def run_yolo(frame, model):
-    # (see previous cell for full content, unchanged)
-    # ... already implemented as in my earlier code ...
     import mediapipe as mp
     import math
     EYE_CLOSED_CLASS = "Closed-Eye"
@@ -271,7 +269,7 @@ def run_yolo(frame, model):
         overall_status = "Sleepy"
     elif run_yolo.yawn_count >= 10:
         overall_status = "Sleepy"
-    elif run_yolo.eye_closed_count >= 10:
+    elif run_yolo.eye_closed_count >= 10 or run_yolo.yawn_count >= 20:
         overall_status = "Drowsy"
     else:
         overall_status = "Normal"
@@ -519,11 +517,12 @@ def run_cnn(frame, model):
         else:
             eye_and_yawn_count = 0
         if (
-            eye_closed_count >= 10 or
             yawn_count >= 10 or
             eye_and_yawn_count >= 10
         ):
             overall_status = "Sleepy"
+        elif eye_closed_count >= 3:
+            overall_status = "Drowsy"
         else:
             overall_status = "Normal"
         run_cnn.eye_closed_count = eye_closed_count
