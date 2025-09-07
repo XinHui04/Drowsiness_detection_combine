@@ -161,7 +161,14 @@ def run_yolo(frame, model):
         run_yolo.prev_status = "Normal"
 
     mp_face_mesh = mp.solutions.face_mesh
-    face_mesh = mp_face_mesh.FaceMesh(max_num_faces=1, refine_landmarks=True, min_detection_confidence=0.5, min_tracking_confidence=0.5)
+    # face_mesh = mp_face_mesh.FaceMesh(max_num_faces=1, refine_landmarks=True, min_detection_confidence=0.5, min_tracking_confidence=0.5, use_gpu=False)
+    face_mesh = mp_face_mesh.FaceMesh(
+        max_num_faces=1,
+        refine_landmarks=True,
+        min_detection_confidence=0.5,
+        min_tracking_confidence=0.5,
+        static_image_mode=False
+    )
     rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     h, w = frame.shape[:2]
     results_list = model.predict(rgb_frame)
@@ -169,6 +176,7 @@ def run_yolo(frame, model):
     mp_results = face_mesh.process(rgb_frame)
 
     pitch = yaw = roll = 0
+    lm = None
     if mp_results.multi_face_landmarks:
         lm = mp_results.multi_face_landmarks[0].landmark
         nose = np.array([lm[1].x*w, lm[1].y*h])
@@ -241,7 +249,7 @@ def run_yolo(frame, model):
     open_prob = np.mean(open_probs) if open_probs else 0
     close_prob = np.mean(close_probs) if close_probs else 0
     yawn_prob = np.mean(yawn_probs) if yawn_probs else 0
-    return frame, overall_status, left_eye_status, right_eye_status, mouth_status, open_prob, close_prob, yawn_prob, (pitch, yaw, roll)
+    return frame, overall_status, left_eye_status, right_eye_status, mouth_status, open_prob, close_prob, yawn_prob, (pitch, yaw, roll), lm
 
 def run_lstm(frame, model):
     # Based on mouth_yawn_detector_lstm.py
@@ -261,11 +269,15 @@ def run_lstm(frame, model):
     face_mesh = mp_face_mesh.FaceMesh(max_num_faces=1, refine_landmarks=True,
                                       min_detection_confidence=0.5, min_tracking_confidence=0.5)
     results = face_mesh.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-    open_prob = close_prob = yawn_prob = 0
+    # open_prob = close_prob = yawn_prob = 0
     pitch = yaw = roll = 0
+    prob_open = 0.0
+    prob_close = 0.0
+    prob_yawn = 0.0
     left_eye_status = right_eye_status = "Unknown"
     mouth_status = "Closed"
     overall_status = "Normal"
+    lm = None
     if results.multi_face_landmarks:
         lm = results.multi_face_landmarks[0].landmark
 
@@ -282,38 +294,65 @@ def run_lstm(frame, model):
         features = np.concatenate([eyes_feat, mouth_feat])
         run_lstm.SEQ_BUFFER.append(features)
 
-        weight_lstm = 0.4
-        weight_ear  = 0.6
-
         if len(run_lstm.SEQ_BUFFER) == SEQUENCE_LENGTH:
             seq = np.array(run_lstm.SEQ_BUFFER)[None, ...]
             probs = model.predict(seq, verbose=0)[0]
         else:
             probs = run_lstm.last_probs
         run_lstm.last_probs = probs
-        open_prob, close_prob, yawn_prob = probs
+        prob_open_lstm, prob_close_lstm, prob_yawn_lstm = probs
         pitch, yaw, roll = get_head_pitch_yaw_roll(lm, w, h)
 
         # EAR calculation
         EAR = ear_avg
-        yawn_ratio = compute_yawn_ratio(lm, w, h)[0]
-        run_lstm.yawn_history.append(yawn_ratio)
-        if len(run_lstm.yawn_history) > FPS:
-            run_lstm.yawn_history.popleft()
-        yawn_smoothed = np.mean(run_lstm.yawn_history)
-        yawn_min = 0.10
-        yawn_max = 0.35
-        yawn_thresh = 0.45
-        yawn_ratio_clamped = np.clip(yawn_smoothed, yawn_min, yawn_max)
-        yawn_scaled = (yawn_ratio_clamped - yawn_min) / (yawn_max - yawn_min)
-        if False:  # TODO: check if mouth open logic needed
-            yawn_scaled = 0.0
-        prob_yawn = weight_lstm * yawn_prob + weight_ear * yawn_scaled
-
         # Eye status
         EAR_MIN_CLOSED = 0.12
         EAR_PARTIAL   = 0.22
         EAR_MAX_OPEN  = 0.28
+
+        #Eye calculation with pitch-adjusted thresholds
+        pitch_adj = 0.0
+        if pitch > 15:      # looking down
+            pitch_adj = -0.02
+        elif pitch < -10:   # looking up
+            pitch_adj = +0.02
+
+        EAR_MIN_CLOSED += pitch_adj
+        EAR_PARTIAL    += pitch_adj
+        EAR_MAX_OPEN   += pitch_adj
+
+        # Normalize EAR into probs
+        ear_norm = np.clip((EAR - EAR_MIN_CLOSED) / (EAR_MAX_OPEN - EAR_MIN_CLOSED), 0, 1)
+        prob_open_ear  = ear_norm
+        prob_close_ear = 1.0 - ear_norm
+
+        # yawn_ratio = compute_yawn_ratio(lm, w, h)[0]
+        yawn_ratio = compute_yawn_ratio(lm, w, h)
+        run_lstm.yawn_history.append(yawn_ratio)
+        if len(run_lstm.yawn_history) > FPS:
+            run_lstm.yawn_history.popleft()
+        yawn_smoothed = np.mean(run_lstm.yawn_history)
+        yawn_min = 0.0   # lower baseline
+        yawn_max = 0.35   # allow wider range
+        yawn_thresh = 0.45  # threshold for deciding "Yawn"
+        yawn_ratio_clamped = np.clip(yawn_smoothed, yawn_min, yawn_max)
+        yawn_scaled = (yawn_ratio_clamped - yawn_min) / (yawn_max - yawn_min)
+        is_mouth_open = yawn_ratio > 0.32   # empirical threshold, can adjust
+        if not is_mouth_open:
+            yawn_scaled = 0.0
+        
+        yawn_adj = 1.0
+        if abs(pitch) > 20 or abs(yaw) > 20:
+            yawn_adj = 1.2
+        yawn_scaled /= yawn_adj
+
+        weight_lstm = 0.4
+        weight_ear  = 0.6
+
+        prob_open  = weight_lstm * prob_open_lstm  + weight_ear * prob_open_ear
+        prob_close = weight_lstm * prob_close_lstm + weight_ear * prob_close_ear
+        prob_yawn  = weight_lstm * prob_yawn_lstm  + weight_ear * yawn_scaled
+
         if EAR < EAR_MIN_CLOSED:
             eye_status = "Closed"
         elif EAR < EAR_PARTIAL:
@@ -341,11 +380,8 @@ def run_lstm(frame, model):
         else:
             overall_status = "Normal"
         left_eye_status = right_eye_status = eye_status
-        if prob_yawn > yawn_thresh:
-            mouth_status = "Yawn"
-        else:
-            mouth_status = "Closed"
-    return frame, overall_status, left_eye_status, right_eye_status, mouth_status, open_prob, close_prob, yawn_prob, (pitch, yaw, roll)
+        mouth_status = "Yawn" if prob_yawn > yawn_thresh else "Closed"
+    return frame, overall_status, left_eye_status, right_eye_status, mouth_status, prob_open, prob_close, prob_yawn, (pitch, yaw, roll), lm
 
 def run_cnn(frame, model):
     # Based on drowsiness_mouth_detector.py
@@ -369,6 +405,7 @@ def run_cnn(frame, model):
     left_eye_status, right_eye_status, mouth_status, face_status = None, None, "unknown", None
     open_prob = close_prob = yawn_prob = 0
     pitch = yaw = roll = 0
+    landmarks = None
     if results.multi_face_landmarks:
         landmarks = results.multi_face_landmarks[0]
         left_eye_indices = [33, 133, 160, 159, 158, 144, 145, 153, 154, 155]
@@ -468,7 +505,7 @@ def run_cnn(frame, model):
         left_eye_status = right_eye_status = "Unknown"
         mouth_status = "Unknown"
         overall_status = "Normal"
-    return frame, overall_status, left_eye_status, right_eye_status, mouth_status, open_prob, close_prob, yawn_prob, (pitch, yaw, roll)
+    return frame, overall_status, left_eye_status, right_eye_status, mouth_status, open_prob, close_prob, yawn_prob, (pitch, yaw, roll), landmarks
 
 MODEL_FUNCS = {
     "YOLO": run_yolo,
@@ -476,20 +513,49 @@ MODEL_FUNCS = {
     "CNN": run_cnn
 }
 
-def draw_status(frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose):
-    color = {"Normal": (0,255,0), "Sleepy": (0,255,255), "Drowsy": (0,0,255)}.get(status, (255,255,255))
-    cv2.putText(frame, f"Status: {status}", (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
-    cv2.putText(frame, f"Left Eye: {left_eye}", (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
-    cv2.putText(frame, f"Right Eye: {right_eye}", (10, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
-    cv2.putText(frame, f"Mouth: {mouth}", (10, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
-    cv2.putText(frame, f"Open={open_prob:.2f} Close={close_prob:.2f} Yawn={yawn_prob:.2f}", (10, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200,255,255), 2)
-    cv2.putText(frame, f"Pitch={head_pose[0]:.1f} Yaw={head_pose[1]:.1f} Roll={head_pose[2]:.1f}", (10, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200,255,255), 2)
+def draw_status(frame, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose, lm=None):
+    h, w = frame.shape[:2]
+    # color = {"Normal": (0,255,0), "Sleepy": (0,255,255), "Drowsy": (0,0,255)}.get(status, (255,255,255))
+    # cv2.putText(frame, f"Status: {status}", (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
+    cv2.putText(frame, f"Left Eye: {left_eye}", (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
+    cv2.putText(frame, f"Right Eye: {right_eye}", (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
+    cv2.putText(frame, f"Mouth: {mouth}", (10, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
+    cv2.putText(frame, f"Open={open_prob:.2f} Close={close_prob:.2f} Yawn={yawn_prob:.2f}", (10, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200,255,255), 2)
+    cv2.putText(frame, f"Pitch={head_pose[0]:.1f} Yaw={head_pose[1]:.1f} Roll={head_pose[2]:.1f}", (10, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200,255,255), 2)
+    if lm is not None:
+        LEFT_EYE_IDX  = [33, 160, 158, 133, 153, 144]
+        RIGHT_EYE_IDX = [362, 385, 387, 263, 373, 380]
+        # Left eye
+        lx1, ly1, lx2, ly2 = get_bbox(lm, LEFT_EYE_IDX, w, h, padding=5)
+        cv2.rectangle(frame, (lx1, ly1), (lx2, ly2), (0, 255, 255), 2)
+        # Right eye
+        rx1, ry1, rx2, ry2 = get_bbox(lm, RIGHT_EYE_IDX, w, h, padding=5)
+        cv2.rectangle(frame, (rx1, ry1), (rx2, ry2), (0, 255, 255), 2)
+        # Mouth
+        mx1, my1, mx2, my2 = get_mouth_bbox(lm, w, h)
+        cv2.rectangle(frame, (mx1, my1), (mx2, my2), (255, 0, 0), 2)
     return frame
+
+# def draw_status(frame, lm=None):
+#     if lm is not None:
+#         h, w = frame.shape[:2]
+#         LEFT_EYE_IDX  = [33, 160, 158, 133, 153, 144]
+#         RIGHT_EYE_IDX = [362, 385, 387, 263, 373, 380]
+#         # Left eye
+#         lx1, ly1, lx2, ly2 = get_bbox(lm, LEFT_EYE_IDX, w, h, padding=5)
+#         cv2.rectangle(frame, (lx1, ly1), (lx2, ly2), (0, 255, 255), 2)
+#         # Right eye
+#         rx1, ry1, rx2, ry2 = get_bbox(lm, RIGHT_EYE_IDX, w, h, padding=5)
+#         cv2.rectangle(frame, (rx1, ry1), (rx2, ry2), (0, 255, 255), 2)
+#         # Mouth
+#         mx1, my1, mx2, my2 = get_mouth_bbox(lm, w, h)
+#         cv2.rectangle(frame, (mx1, my1), (mx2, my2), (255, 0, 0), 2)
+#     return frame
 
 # ======= InfoPanel and CameraWidget (unchanged, from previous) =======
 class InfoPanel(QLabel):
-    def __init__(self):
-        super().__init__()
+    def _init_(self):
+        super()._init_()
         self.setMinimumWidth(350)
         self.setStyleSheet(
             "background-color: white; border: 1px solid #333; padding: 16px;"
@@ -500,6 +566,8 @@ class InfoPanel(QLabel):
     def set_info(self, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose):
         color = {"Normal": "#4CAF50", "Sleepy": "#FFC107", "Drowsy": "#F44336"}.get(status, "#333")
         title = f"<span style='font-size:22px;font-weight:600;color:{color};'>Drowsiness Detector</span>"
+        if head_pose is None or not hasattr(head_pose, "_getitem_"):
+            head_pose = (0.0, 0.0, 0.0)
         html = (
             f"{title}"
             f"<hr style='border:1px solid #4CAF50;'>"
@@ -516,8 +584,8 @@ class InfoPanel(QLabel):
         self.setText(html)
 
 class CameraWidget(QLabel):
-    def __init__(self):
-        super().__init__()
+    def _init_(self):
+        super()._init_()
         self.setFixedSize(640, 480)
         self.setStyleSheet("border: 2px solid #333; background: #222;")
         self.setAlignment(Qt.AlignCenter)
@@ -535,8 +603,8 @@ class DetectionThread(QThread):
     update_status = pyqtSignal(str)
     update_info = pyqtSignal(object, object, object, object, float, float, float, object)
     update_frame = pyqtSignal(np.ndarray)
-    def __init__(self, model_func, input_type, model, input_path=None):
-        super().__init__()
+    def _init_(self, model_func, input_type, model, input_path=None):
+        super()._init_()
         self.model_func = model_func
         self.model = model
         self.input_type = input_type
@@ -549,9 +617,34 @@ class DetectionThread(QThread):
                 ret, frame = cap.read()
                 if not ret:
                     break
-                frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose = self.model_func(frame, self.model)
+                frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose, lm = self.model_func(frame, self.model)
+                frame = draw_status(
+                    frame, 
+                    left_eye, 
+                    right_eye, 
+                    mouth, 
+                    open_prob, 
+                    close_prob, 
+                    yawn_prob, 
+                    head_pose, 
+                    lm=lm
+                )
+                self.update_info.emit(status, left_eye, right_eye, mouth,
+                                    open_prob, close_prob, yawn_prob, head_pose)
                 self.update_frame.emit(frame)
-                self.update_info.emit(status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose)
+
+                # frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose, lm = self.model_func(frame, self.model)
+                # # frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose, lm = self.model_func(frame, self.model)
+                # frame = draw_status(frame, lm=lm)
+                # self.update_info.emit(status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose)
+                # # self.update_status.emit(status)
+                # self.update_info.emit(status, left_eye, right_eye, mouth,
+                #                     open_prob, close_prob, yawn_prob, head_pose)
+                # frame = draw_status(frame, lm=lm)
+                # # self.update_frame.emit(frame)
+                # self.update_info.emit(status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose)
+                # self.update_frame.emit(frame)
+                # self.update_info.emit(status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose)
                 if cv2.waitKey(1) & 0xFF == ord('q'):
                     break
             cap.release()
@@ -575,8 +668,8 @@ class DetectionThread(QThread):
 
 # ============= MainWindow =============
 class MainWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
+    def _init_(self):
+        super()._init_()
         self.setWindowTitle("Drowsiness Detection System")
         self.setGeometry(100, 100, 1100, 650)
         self.setStyleSheet("background-color: #f8f8f8; font-family: Arial;")
@@ -680,25 +773,40 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Input Required", "Please select a file.")
             return
 
+        # if model_name not in self.loaded_models:
+        #     self.info_panel.set_info("Loading...", "","","",0,0,0,(0,0,0))
+        #     QApplication.processEvents()
+        #     try:
+        #         self.loaded_models[model_name] = MODEL_LOADERS[model_name]()
+        #     except Exception as e:
+        #         QMessageBox.warning(self, "Model Load Error", f"Failed to load {model_name} model:\n{e}")
+        #         return
+        # model = self.loaded_models[model_name]
+
+        # if self.thread and self.thread.isRunning():
+        #     self.thread.terminate()
+
+        # self.thread = DetectionThread(model_func, input_type, model, input_path)
+        # self.thread.update_info.connect(self.info_panel.set_info)
+        # self.thread.update_frame.connect(self.cam_widget.update_image)
+        # self.thread.start()
         if model_name not in self.loaded_models:
-            self.info_panel.set_info("Loading...", "","","",0,0,0,(0,0,0))
-            QApplication.processEvents()
-            try:
-                self.loaded_models[model_name] = MODEL_LOADERS[model_name]()
-            except Exception as e:
-                QMessageBox.warning(self, "Model Load Error", f"Failed to load {model_name} model:\n{e}")
-                return
+            self.info_panel.set_info("Loading...", "", "", "", 0, 0, 0, (0.0, 0.0, 0.0))
+            QApplication.processEvents() 
+            self.loaded_models[model_name] = MODEL_LOADERS[model_name]()
+
         model = self.loaded_models[model_name]
 
         if self.thread and self.thread.isRunning():
             self.thread.terminate()
+            self.thread.wait()
 
         self.thread = DetectionThread(model_func, input_type, model, input_path)
-        self.thread.update_info.connect(self.info_panel.set_info)
         self.thread.update_frame.connect(self.cam_widget.update_image)
+        self.thread.update_info.connect(self.info_panel.set_info)
         self.thread.start()
 
-if __name__ == "__main__":
+if _name_ == "_main_":
     app = QApplication(sys.argv)
     window = MainWindow()
     window.show()
