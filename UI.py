@@ -10,6 +10,9 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QImage, QPixmap
 
+# ==== SOUND SUPPORT ====
+from PyQt5.QtMultimedia import QSound
+
 # ======== MODEL LOADING SECTION ========
 def load_yolo():
     from ultralytics import YOLO
@@ -421,7 +424,6 @@ def run_cnn(frame, model):
     eye_closed_count = getattr(run_cnn, "eye_closed_count", 0)
     yawn_count = getattr(run_cnn, "yawn_count", 0)
     eye_and_yawn_count = getattr(run_cnn, "eye_and_yawn_count", 0)
-    alarm_on = getattr(run_cnn, "alarm_on", False)
 
     mp_face_mesh = mp.solutions.face_mesh
     face_mesh = mp_face_mesh.FaceMesh(static_image_mode=False, max_num_faces=1, refine_landmarks=True)
@@ -601,22 +603,27 @@ class CameraWidget(QLabel):
         pixmap = QPixmap.fromImage(q_img).scaled(self.size(), Qt.KeepAspectRatio)
         self.setPixmap(pixmap)
 
-# ======= DetectionThread (unchanged except you might want to connect update_frame slot) =======
+# ======= DetectionThread =======
 class DetectionThread(QThread):
     update_status = pyqtSignal(str)
     update_info = pyqtSignal(object, object, object, object, float, float, float, object)
     update_frame = pyqtSignal(np.ndarray)
+    play_alarm = pyqtSignal(bool)  # True to play, False to stop
+
     def __init__(self, model_func, input_type, model, input_path=None):
         super().__init__()
         self.model_func = model_func
         self.model = model
         self.input_type = input_type
         self.input_path = input_path
+        self._should_stop = False
 
     def run(self):
+        self._should_stop = False
+        alarm_active = False
         if self.input_type == "Webcam":
             cap = cv2.VideoCapture(0)
-            while True:
+            while not self._should_stop:
                 ret, frame = cap.read()
                 if not ret:
                     break
@@ -628,18 +635,36 @@ class DetectionThread(QThread):
                 self.update_info.emit(status, left_eye, right_eye, mouth,
                                     open_prob, close_prob, yawn_prob, head_pose)
                 self.update_frame.emit(frame)
+                # Drowsiness alarm logic:
+                if status in ("Drowsy", "Sleepy"):
+                    if not alarm_active:
+                        self.play_alarm.emit(True)
+                        alarm_active = True
+                else:
+                    if alarm_active:
+                        self.play_alarm.emit(False)
+                        alarm_active = False
+
                 if cv2.waitKey(1) & 0xFF == ord('q'):
                     break
             cap.release()
         elif self.input_type == "Video":
             cap = cv2.VideoCapture(self.input_path)
-            while cap.isOpened():
+            while cap.isOpened() and not self._should_stop:
                 ret, frame = cap.read()
                 if not ret:
                     break
                 frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose, _ = self.model_func(frame, self.model)
                 self.update_frame.emit(frame)
                 self.update_info.emit(status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose)
+                if status in ("Drowsy", "Sleepy"):
+                    if not alarm_active:
+                        self.play_alarm.emit(True)
+                        alarm_active = True
+                else:
+                    if alarm_active:
+                        self.play_alarm.emit(False)
+                        alarm_active = False
                 if cv2.waitKey(30) & 0xFF == ord('q'):
                     break
             cap.release()
@@ -648,6 +673,13 @@ class DetectionThread(QThread):
             frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose, _ = self.model_func(frame, self.model)
             self.update_frame.emit(frame)
             self.update_info.emit(status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose)
+            if status in ("Drowsy", "Sleepy"):
+                self.play_alarm.emit(True)
+            else:
+                self.play_alarm.emit(False)
+
+    def stop(self):
+        self._should_stop = True
 
 # ============= MainWindow =============
 class MainWindow(QMainWindow):
@@ -721,6 +753,8 @@ class MainWindow(QMainWindow):
 
         self.loaded_models = {}
         self.thread = None
+        self.alarm = QSound("data/alarm.mp3")
+        self.alarm.setLoops(QSound.Infinite)  # Loop as long as needed
 
     def on_input_change(self, text):
         self.file_button.setEnabled(text in ["Video", "Photo"])
@@ -764,13 +798,23 @@ class MainWindow(QMainWindow):
         model = self.loaded_models[model_name]
 
         if self.thread and self.thread.isRunning():
+            self.thread.stop()
             self.thread.terminate()
             self.thread.wait()
 
         self.thread = DetectionThread(model_func, input_type, model, input_path)
         self.thread.update_frame.connect(self.cam_widget.update_image)
         self.thread.update_info.connect(self.info_panel.set_info)
+        self.thread.play_alarm.connect(self.handle_alarm)
         self.thread.start()
+
+    def handle_alarm(self, should_play):
+        if should_play:
+            if not self.alarm.isFinished():
+                return  # Already playing
+            self.alarm.play()
+        else:
+            self.alarm.stop()
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
