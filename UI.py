@@ -802,7 +802,7 @@ class DetectionThread(QThread):
                 ret, frame = cap.read()
                 if not ret:
                     break
-                frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose = self.model_func(frame, self.model)
+                frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose, _ = self.model_func(frame, self.model)
                 self.update_frame.emit(frame)
                 self.update_info.emit(status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose)
                 if cv2.waitKey(30) & 0xFF == ord('q'):
@@ -810,7 +810,7 @@ class DetectionThread(QThread):
             cap.release()
         elif self.input_type == "Photo":
             frame = cv2.imread(self.input_path)
-            frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose = self.model_func(frame, self.model)
+            frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose, _ = self.model_func(frame, self.model)
             self.update_frame.emit(frame)
             self.update_info.emit(status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose)
 
