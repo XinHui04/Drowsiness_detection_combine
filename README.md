@@ -60,15 +60,6 @@ pip install -r requirements.txt
 ```sh
 python UI.py
 ```
-or, for alternative interfaces:
-```sh
-python drowsiness_detector_gui2.py
-```
-or
-```sh
-python drowsiness_detector_cnn.py
-```
-
 ### 2. Using the GUI
 
 - **Select Model:** Choose from YOLO, LSTM, or CNN.

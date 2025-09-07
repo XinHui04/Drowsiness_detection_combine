@@ -412,129 +412,7 @@ def run_lstm(frame, model):
 def run_cnn(frame, model):
     import mediapipe as mp
     from keras.preprocessing.image import img_to_array
-    IMG_SIZE = 145
-    LABELS = ["Closed-Eye", "Open-Eye", "Yawn"]
-    EYE_CLOSED_CLASS = "Closed-Eye"
-    EYE_OPEN_CLASS = "Open-Eye"
-    YAWN_CLASS = "Yawn"
-    eye_closed_count = getattr(run_cnn, "eye_closed_count", 0)
-    yawn_count = getattr(run_cnn, "yawn_count", 0)
-    eye_and_yawn_count = getattr(run_cnn, "eye_and_yawn_count", 0)
-    alarm_on = getattr(run_cnn, "alarm_on", False)
-
-    mp_face_mesh = mp.solutions.face_mesh
-    face_mesh = mp_face_mesh.FaceMesh(static_image_mode=False, max_num_faces=1, refine_landmarks=True)
-    height, width = frame.shape[:2]
-    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    results = face_mesh.process(rgb_frame)
-    left_eye_status, right_eye_status, mouth_status, face_status = None, None, "unknown", None
-    open_prob = close_prob = yawn_prob = 0
-    pitch = yaw = roll = 0
-    landmarks = None
-    if results.multi_face_landmarks:
-        landmarks = results.multi_face_landmarks[0]
-        left_eye_indices = [33, 133, 160, 159, 158, 144, 145, 153, 154, 155]
-        right_eye_indices = [263, 362, 387, 386, 385, 373, 374, 380, 381, 382]
-
-        # Left eye
-        left_eye_img, _ = crop_eye(frame, landmarks, left_eye_indices, width, height)
-        if left_eye_img is not None and left_eye_img.size > 0:
-            try:
-                eye_img = cv2.resize(left_eye_img, (IMG_SIZE, IMG_SIZE))
-                eye_img = eye_img.astype('float32') / 255.0
-                eye_img = img_to_array(eye_img)
-                eye_img = np.expand_dims(eye_img, axis=0)
-                pred = model.predict(eye_img, verbose=0)
-                pred_label = LABELS[np.argmax(pred)]
-                if pred_label == EYE_CLOSED_CLASS:
-                    left_eye_status = "Closed"
-                    close_prob = float(pred[0][0])
-                elif pred_label == EYE_OPEN_CLASS:
-                    left_eye_status = "Open"
-                    open_prob = float(pred[0][1])
-                else:
-                    left_eye_status = "Unknown"
-            except:
-                left_eye_status = "Unknown"
-        # Right eye
-        right_eye_img, _ = crop_eye(frame, landmarks, right_eye_indices, width, height)
-        if right_eye_img is not None and right_eye_img.size > 0:
-            try:
-                eye_img = cv2.resize(right_eye_img, (IMG_SIZE, IMG_SIZE))
-                eye_img = eye_img.astype('float32') / 255.0
-                eye_img = img_to_array(eye_img)
-                eye_img = np.expand_dims(eye_img, axis=0)
-                pred = model.predict(eye_img, verbose=0)
-                pred_label = LABELS[np.argmax(pred)]
-                if pred_label == EYE_CLOSED_CLASS:
-                    right_eye_status = "Closed"
-                    close_prob = float(pred[0][0])
-                elif pred_label == EYE_OPEN_CLASS:
-                    right_eye_status = "Open"
-                    open_prob = float(pred[0][1])
-                else:
-                    right_eye_status = "Unknown"
-            except:
-                right_eye_status = "Unknown"
-        # Mouth
-        mouth_img, _ = crop_mouth(frame, landmarks, width, height)
-        mouth_open = is_mouth_open(mouth_img)
-        # Whole face crop for face_status
-        xs = [int(lm.x * width) for lm in landmarks.landmark]
-        ys = [int(lm.y * height) for lm in landmarks.landmark]
-        x_min = max(min(xs)-10, 0)
-        x_max = min(max(xs)+10, width)
-        y_min = max(min(ys)-10, 0)
-        y_max = min(max(ys)+10, height)
-        face_img = frame[y_min:y_max, x_min:x_max]
-        if face_img.size > 0:
-            try:
-                resized_face = cv2.resize(face_img, (IMG_SIZE, IMG_SIZE))
-                face_arr = resized_face.astype('float32') / 255.0
-                face_arr = img_to_array(face_arr)
-                face_arr = np.expand_dims(face_arr, axis=0)
-                pred = model.predict(face_arr, verbose=0)
-                face_status = LABELS[np.argmax(pred)]
-                yawn_prob = float(pred[0][2])
-            except:
-                face_status = "unknown"
-        if face_status == YAWN_CLASS or mouth_open:
-            mouth_status = "Yawn"
-        else:
-            mouth_status = "Closed"
-        # Drowsiness logic
-        if left_eye_status == "Closed" and right_eye_status == "Closed":
-            eye_closed_count += 1
-        else:
-            eye_closed_count = 0
-        if face_status == YAWN_CLASS or mouth_open:
-            yawn_count += 1
-        else:
-            yawn_count = 0
-        if (left_eye_status == "Closed" and right_eye_status == "Closed" and (face_status == YAWN_CLASS or mouth_open)):
-            eye_and_yawn_count += 1
-        else:
-            eye_and_yawn_count = 0
-        if (
-            eye_closed_count >= 10 or
-            yawn_count >= 10 or
-            eye_and_yawn_count >= 10
-        ):
-            overall_status = "Sleepy"
-        else:
-            overall_status = "Normal"
-        run_cnn.eye_closed_count = eye_closed_count
-        run_cnn.yawn_count = yawn_count
-        run_cnn.eye_and_yawn_count = eye_and_yawn_count
-    else:
-        left_eye_status = right_eye_status = "Unknown"
-        mouth_status = "Unknown"
-        overall_status = "Normal"
-    return frame, overall_status, left_eye_status, right_eye_status, mouth_status, open_prob, close_prob, yawn_prob, (pitch, yaw, roll), landmarks
-
-    # Based on drowsiness_mouth_detector.py
-    import mediapipe as mp
-    from keras.preprocessing.image import img_to_array
+    # from tensorflow.keras.utils import img_to_array
     IMG_SIZE = 145
     LABELS = ["Closed-Eye", "Open-Eye", "Yawn"]
     EYE_CLOSED_CLASS = "Closed-Eye"
@@ -684,22 +562,6 @@ def draw_status(frame, left_eye, right_eye, mouth, open_prob, close_prob, yawn_p
         cv2.rectangle(frame, (mx1, my1), (mx2, my2), (255, 0, 0), 2)
     return frame
 
-# def draw_status(frame, lm=None):
-#     if lm is not None:
-#         h, w = frame.shape[:2]
-#         LEFT_EYE_IDX  = [33, 160, 158, 133, 153, 144]
-#         RIGHT_EYE_IDX = [362, 385, 387, 263, 373, 380]
-#         # Left eye
-#         lx1, ly1, lx2, ly2 = get_bbox(lm, LEFT_EYE_IDX, w, h, padding=5)
-#         cv2.rectangle(frame, (lx1, ly1), (lx2, ly2), (0, 255, 255), 2)
-#         # Right eye
-#         rx1, ry1, rx2, ry2 = get_bbox(lm, RIGHT_EYE_IDX, w, h, padding=5)
-#         cv2.rectangle(frame, (rx1, ry1), (rx2, ry2), (0, 255, 255), 2)
-#         # Mouth
-#         mx1, my1, mx2, my2 = get_mouth_bbox(lm, w, h)
-#         cv2.rectangle(frame, (mx1, my1), (mx2, my2), (255, 0, 0), 2)
-#     return frame
-
 # ======= InfoPanel and CameraWidget (unchanged, from previous) =======
 class InfoPanel(QLabel):
     def __init__(self):
@@ -780,19 +642,6 @@ class DetectionThread(QThread):
                 self.update_info.emit(status, left_eye, right_eye, mouth,
                                     open_prob, close_prob, yawn_prob, head_pose)
                 self.update_frame.emit(frame)
-
-                # frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose, lm = self.model_func(frame, self.model)
-                # # frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose, lm = self.model_func(frame, self.model)
-                # frame = draw_status(frame, lm=lm)
-                # self.update_info.emit(status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose)
-                # # self.update_status.emit(status)
-                # self.update_info.emit(status, left_eye, right_eye, mouth,
-                #                     open_prob, close_prob, yawn_prob, head_pose)
-                # frame = draw_status(frame, lm=lm)
-                # # self.update_frame.emit(frame)
-                # self.update_info.emit(status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose)
-                # self.update_frame.emit(frame)
-                # self.update_info.emit(status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose)
                 if cv2.waitKey(1) & 0xFF == ord('q'):
                     break
             cap.release()
@@ -921,23 +770,6 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Input Required", "Please select a file.")
             return
 
-        # if model_name not in self.loaded_models:
-        #     self.info_panel.set_info("Loading...", "","","",0,0,0,(0,0,0))
-        #     QApplication.processEvents()
-        #     try:
-        #         self.loaded_models[model_name] = MODEL_LOADERS[model_name]()
-        #     except Exception as e:
-        #         QMessageBox.warning(self, "Model Load Error", f"Failed to load {model_name} model:\n{e}")
-        #         return
-        # model = self.loaded_models[model_name]
-
-        # if self.thread and self.thread.isRunning():
-        #     self.thread.terminate()
-
-        # self.thread = DetectionThread(model_func, input_type, model, input_path)
-        # self.thread.update_info.connect(self.info_panel.set_info)
-        # self.thread.update_frame.connect(self.cam_widget.update_image)
-        # self.thread.start()
         if model_name not in self.loaded_models:
             self.info_panel.set_info("Loading...", "", "", "", 0, 0, 0, (0.0, 0.0, 0.0))
             QApplication.processEvents() 
