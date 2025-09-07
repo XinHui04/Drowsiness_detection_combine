@@ -539,15 +539,8 @@ MODEL_FUNCS = {
     "CNN": run_cnn
 }
 
-def draw_status(frame, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose, lm=None):
+def draw_status(frame,lm=None):
     h, w = frame.shape[:2]
-    # color = {"Normal": (0,255,0), "Sleepy": (0,255,255), "Drowsy": (0,0,255)}.get(status, (255,255,255))
-    # cv2.putText(frame, f"Status: {status}", (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
-    cv2.putText(frame, f"Left Eye: {left_eye}", (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
-    cv2.putText(frame, f"Right Eye: {right_eye}", (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
-    cv2.putText(frame, f"Mouth: {mouth}", (10, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
-    cv2.putText(frame, f"Open={open_prob:.2f} Close={close_prob:.2f} Yawn={yawn_prob:.2f}", (10, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200,255,255), 2)
-    cv2.putText(frame, f"Pitch={head_pose[0]:.1f} Yaw={head_pose[1]:.1f} Roll={head_pose[2]:.1f}", (10, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200,255,255), 2)
     if lm is not None:
         LEFT_EYE_IDX  = [33, 160, 158, 133, 153, 144]
         RIGHT_EYE_IDX = [362, 385, 387, 263, 373, 380]
@@ -630,13 +623,6 @@ class DetectionThread(QThread):
                 frame, status, left_eye, right_eye, mouth, open_prob, close_prob, yawn_prob, head_pose, lm = self.model_func(frame, self.model)
                 frame = draw_status(
                     frame, 
-                    left_eye, 
-                    right_eye, 
-                    mouth, 
-                    open_prob, 
-                    close_prob, 
-                    yawn_prob, 
-                    head_pose, 
                     lm=lm
                 )
                 self.update_info.emit(status, left_eye, right_eye, mouth,
