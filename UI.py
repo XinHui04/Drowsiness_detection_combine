@@ -10,10 +10,10 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QImage, QPixmap
 
-# ==== SOUND SUPPORT ====
+# SOUND SUPPORT
 from PyQt5.QtMultimedia import QSound
 
-# ======== MODEL LOADING SECTION ========
+# MODEL LOADING SECTION 
 def load_yolo():
     from ultralytics import YOLO
     return YOLO("YOLO/YOLO_Drowsiness_Detection.onnx")
@@ -32,7 +32,7 @@ MODEL_LOADERS = {
     "CNN": load_cnn
 }
 
-# ======== LSTM SUPPORT FUNCTIONS (from mouth_yawn_detector_lstm.py) ========
+# LSTM SUPPORT FUNCTIONS
 import mediapipe as mp
 import math
 
@@ -134,7 +134,7 @@ def get_head_pitch_yaw_roll(lm, w, h):
     pitch = math.atan2(nose[1] - (left_eye[1]+right_eye[1])/2, eye_line[1] if eye_line[1]!=0 else 1e-6) * 180 / math.pi
     return pitch, yaw, roll
 
-# ======== CNN SUPPORT FUNCTIONS (from drowsiness_mouth_detector.py) ========
+# CNN SUPPORT FUNCTIONS
 def crop_eye(frame, landmarks, indices, w, h):
     pts = [(int(landmarks.landmark[idx].x * w), int(landmarks.landmark[idx].y * h)) for idx in indices]
     x_min = max(min(p[0] for p in pts)-3, 0)
@@ -252,7 +252,7 @@ def run_yolo(frame, model):
     else:
         mouth_status = "Closed"
 
-    # Drowsiness logic for status
+    # Drowsiness for status
     if left_eye_status == "Closed" and right_eye_status == "Closed":
         run_yolo.eye_closed_count += 1
     else:
@@ -279,7 +279,6 @@ def run_yolo(frame, model):
     return frame, overall_status, left_eye_status, right_eye_status, mouth_status, open_prob, close_prob, yawn_prob, (pitch, yaw, roll), lm
 
 def run_lstm(frame, model):
-    # Based on mouth_yawn_detector_lstm.py
     import mediapipe as mp
     mp_face_mesh = mp.solutions.face_mesh
     if not hasattr(run_lstm, "SEQ_BUFFER"):
@@ -556,7 +555,8 @@ def draw_status(frame,lm=None):
         cv2.rectangle(frame, (mx1, my1), (mx2, my2), (255, 0, 0), 2)
     return frame
 
-# ======= InfoPanel and CameraWidget (unchanged, from previous) =======
+# UI COMPONENTS
+# InfoPanel and CameraWidget
 class InfoPanel(QLabel):
     def __init__(self):
         super().__init__()
@@ -602,7 +602,7 @@ class CameraWidget(QLabel):
         pixmap = QPixmap.fromImage(q_img).scaled(self.size(), Qt.KeepAspectRatio)
         self.setPixmap(pixmap)
 
-# ======= DetectionThread =======
+# DetectionThread
 class DetectionThread(QThread):
     update_status = pyqtSignal(str)
     update_info = pyqtSignal(object, object, object, object, float, float, float, object)
@@ -680,7 +680,7 @@ class DetectionThread(QThread):
     def stop(self):
         self._should_stop = True
 
-# ============= MainWindow =============
+# MainWindow
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
