@@ -1,7 +1,7 @@
 task: detect
 mode: train
 model: yolov8n.pt
-data: combined\data.yaml
+data: dataset\data.yaml
 epochs: 15
 time: null
 patience: 10
