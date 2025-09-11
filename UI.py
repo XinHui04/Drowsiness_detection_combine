@@ -49,7 +49,6 @@ OUTER_LIPS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375,
                318, 324, 308, 78]
 
 def get_bbox(landmarks, indices, w, h, padding=5):
-    # If landmarks has attribute "landmark", use it (CNN)
     if hasattr(landmarks, "landmark"):
         data = landmarks.landmark
     else:
@@ -60,7 +59,6 @@ def get_bbox(landmarks, indices, w, h, padding=5):
     return max(0, x_min-padding), max(0, y_min-padding), min(w, x_max+padding), min(h, y_max+padding)
 
 def get_mouth_bbox(lm, w, h, padding_top=15, padding_bottom=8, padding_side=10):
-    # Accepts either .landmark (CNN) or list (LSTM)
     if hasattr(lm, "landmark"):
         data = lm.landmark
     else:
